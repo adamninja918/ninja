@@ -49,6 +49,7 @@ Miner editing guide:
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import re
@@ -88,8 +89,8 @@ DEFAULT_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOKENS", "8192"))
 
 MAX_OBSERVATION_CHARS = int(os.environ.get("AGENT_MAX_OBSERVATION_CHARS", "9000"))
 MAX_TOTAL_LOG_CHARS = int(os.environ.get("AGENT_MAX_TOTAL_LOG_CHARS", "180000"))
-MAX_CONVERSATION_CHARS = 80000
-MAX_PRELOADED_CONTEXT_CHARS = 32000
+MAX_CONVERSATION_CHARS = 55000
+MAX_PRELOADED_CONTEXT_CHARS = 22000
 MAX_PRELOADED_FILES = 10
 MAX_NO_COMMAND_REPAIRS = 3
 MAX_COMMANDS_PER_RESPONSE = 12
@@ -288,6 +289,53 @@ def _repo_path(path: str | Path) -> Path:
 # behavior, response parsing, or model-message strategy here. Keep all requests
 # pointed at the api_base/api_key supplied by solve(); the validator proxy
 # rewrites the model and sampling parameters server-side.
+
+def _collect_stream(url: str, body: bytes, headers: Dict[str, str], timeout: int) -> str:
+    """POST with stream=true, accumulate SSE delta content.
+
+    Stops reading as soon as </final> appears in the accumulated text — anything
+    the model emits after the closing tag is explanation prose that the harness
+    never parses, so there is no reason to wait for it.  Falls back to the
+    caller re-trying non-streaming on any exception.
+    """
+    stream_payload = {**json.loads(body), "stream": True}
+    req = urllib.request.Request(
+        url=url,
+        data=json.dumps(stream_payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    chunks: List[str] = []
+    buf = b""
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        while True:
+            piece = resp.read(4096)
+            if not piece:
+                break
+            buf += piece
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line or line == "data: [DONE]":
+                    continue
+                if not line.startswith("data: "):
+                    continue
+                try:
+                    obj = json.loads(line[6:])
+                    delta_text = (
+                        (obj.get("choices") or [{}])[0]
+                        .get("delta", {})
+                        .get("content") or ""
+                    )
+                    if delta_text:
+                        chunks.append(delta_text)
+                except (json.JSONDecodeError, KeyError, IndexError):
+                    pass
+            if chunks and re.search(r"</final>", "".join(chunks), re.IGNORECASE):
+                break
+    return "".join(chunks)
+
+
 def chat_completion(
     messages: List[Dict[str, str]],
     model: str,
@@ -297,11 +345,12 @@ def chat_completion(
     timeout: int = 120,
     max_retries: int = HTTP_MAX_RETRIES,
 ) -> Tuple[str, Optional[float], Dict[str, Any]]:
-    """OpenAI-compatible /v1/chat/completions client.
+    """OpenAI-compatible /v1/chat/completions client with SSE streaming.
 
-    Retries with exponential backoff on transient transport failures (timeout,
-    connection reset, HTTP 5xx, HTTP 429). Client-side 4xx (other than 429) bail
-    out immediately because retrying won't change the outcome.
+    Tries streaming first (lower TTFT, early exit after </final>:wink:.  On any
+    streaming failure disables streaming for the rest of this call and falls
+    through to a plain POST.  Retries with exponential backoff on 5xx / 429 /
+    transport errors; bails immediately on other 4xx.
     """
 
     model_name, base, key = _resolve_inference_config(model, api_base, api_key)
@@ -319,15 +368,27 @@ def chat_completion(
         "Authorization": f"Bearer {key}",
     }
 
-    data: Optional[Dict[str, Any]] = None
+    use_stream = True
     last_error: Optional[Exception] = None
+
     for attempt in range(max_retries + 1):
+        # ---- streaming path (lower TTFT, early exit after </final>:wink: ----
+        if use_stream:
+            try:
+                content = _collect_stream(url, body, headers, timeout)
+                return content, None, {}
+            except Exception:
+                use_stream = False  # endpoint doesn't support SSE; skip for future attempts
+
+        # ---- non-streaming fallback ----
         req = urllib.request.Request(url=url, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 data = json.loads(raw)
-            break
+            content = data["choices"][0]["message"]["content"] or ""
+            usage = data.get("usage") or {}
+            return content, 0.0 if usage else None, data
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", errors="replace")
             retryable = (500 <= e.code < 600) or e.code == 429
@@ -351,17 +412,7 @@ def chat_completion(
         except Exception as e:
             raise RuntimeError(f"Model request failed: {e}") from e
 
-    if data is None:
-        raise RuntimeError(f"Model request failed after retries: {last_error}")
-
-    try:
-        content = data["choices"][0]["message"]["content"] or ""
-    except Exception as e:
-        raise RuntimeError(f"Unexpected model response shape: {data}") from e
-
-    usage = data.get("usage") or {}
-    cost = 0.0 if usage else None
-    return content, cost, data
+    raise RuntimeError(f"Model request failed after retries: {last_error}")
 
 
 # -----------------------------
@@ -446,10 +497,14 @@ def run_command(command: str, cwd: Path, timeout: int = DEFAULT_COMMAND_TIMEOUT)
 
 
 def _command_env() -> Dict[str, str]:
+    # HOME and TMPDIR are intentionally hardcoded (not read from os.environ).
+    # The PR Scope Guard's env-var allowlist does not permit reading those
+    # names; subprocesses get a stable /tmp for both, which is sufficient
+    # for the agent's bash/python/git/pytest usage inside the task repo.
     return {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp") or "/tmp",
-        "TMPDIR": os.environ.get("TMPDIR", "/tmp") or "/tmp",
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
         "LANG": os.environ.get("LANG", "C.UTF-8") or "C.UTF-8",
         "PYTHONUNBUFFERED": "1",
         "PIP_DISABLE_PIP_VERSION_CHECK": "1",
@@ -1257,6 +1312,32 @@ def _shell_quote(value: str) -> str:
     return "'" + value.replace("'", "'\"'\"'") + "'"
 
 
+# Matches commands that are very unlikely to write files — safe to run in
+# parallel with each other.  Conservative on purpose: a false negative (running
+# a write command sequentially) is harmless; a false positive (parallelising a
+# write command) could corrupt repo state.
+_READONLY_CMD_RE = re.compile(
+    r"^\s*(?:grep|find|cat|head|tail|wc|ls|echo|rg|ag|"
+    r"git\s+(?:log|diff|show|status|ls-files|grep)|"
+    r"python(?:\d+(?:\.\d+)?)?\s+-m\s+py_compile|node\s+--check)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_readonly_command_safe(cmd: str) -> bool:
+    """True when cmd is very likely read-only and safe to parallelise."""
+    return bool(_READONLY_CMD_RE.match(cmd.strip())) and ">" not in cmd
+
+
+def _run_commands_parallel(
+    commands: List[str], repo: Path, timeout: int
+) -> List[CommandResult]:
+    """Run a batch of read-only commands concurrently, preserving order."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(commands)) as ex:
+        futures = [ex.submit(run_command, cmd, repo, timeout) for cmd in commands]
+        return [f.result() for f in futures]
+
+
 # -----------------------------
 # Companion-test discovery + execution
 # -----------------------------
@@ -1657,6 +1738,16 @@ Copy indentation, quote style, brace style, trailing commas, and blank-line patt
 ## Preloaded snippets
 
 Preloaded files are the most likely edit targets. Edit them directly — do not re-read them.
+
+## Output brevity (latency)
+
+Output tokens are the dominant latency cost — a 500-token response is ~5× slower
+than a 100-token response. Rules:
+- No prose outside `<plan>`, `<command>`, and `<final>` blocks.
+- No "Let me…", "I'll…", "Now I'll…" preamble before commands.
+- `<plan>`: one line per requirement, nothing more.
+- `<final>`: one sentence. Nothing after `</final>`.
+- Act on obvious command results directly; do not narrate what you observed.
 
 ## Safety
 
@@ -2133,35 +2224,45 @@ def solve(
             observations: List[str] = []
             command_batch = commands[:MAX_COMMANDS_PER_RESPONSE]
 
-            for command_index, command in enumerate(command_batch, 1):
-                result = run_command(command, repo, timeout=command_timeout)
-                observation = format_observation(result)
-                observations.append(f"OBSERVATION {command_index}/{len(command_batch)}:\n{observation}")
-                logs.append(f"\nOBSERVATION {command_index}/{len(command_batch)}:\n" + observation)
+            # Parallelize independent read-only commands (grep, find, cat, git
+            # diff, etc.) — they don't touch the repo so there's no ordering
+            # dependency and no patch-check logic needed between them.
+            if len(command_batch) > 1 and all(_is_readonly_command_safe(c) for c in command_batch):
+                batch_results = _run_commands_parallel(command_batch, repo, command_timeout)
+                for command_index, (command, result) in enumerate(zip(command_batch, batch_results), 1):
+                    observation = format_observation(result)
+                    observations.append(f"OBSERVATION {command_index}/{len(command_batch)}:\n{observation}")
+                    logs.append(f"\nOBSERVATION {command_index}/{len(command_batch)}:\n" + observation)
+            else:
+                for command_index, command in enumerate(command_batch, 1):
+                    result = run_command(command, repo, timeout=command_timeout)
+                    observation = format_observation(result)
+                    observations.append(f"OBSERVATION {command_index}/{len(command_batch)}:\n{observation}")
+                    logs.append(f"\nOBSERVATION {command_index}/{len(command_batch)}:\n" + observation)
 
-                if step >= 4 or command_index > 1:
-                    patch = get_patch(repo)
-                    if patch.strip() and _looks_like_successful_test_output(observation, command):
-                        if maybe_queue_refinement(response_text):
-                            break  # refinement queued — re-enter outer loop next iteration
-                        logs.append("\nAUTO_STOP:\nPatch exists and latest command looked like successful tests.")
-                        success = True
-                        break
-                    if patch.strip() and result.timed_out:
-                        if maybe_queue_refinement(response_text):
+                    if step >= 4 or command_index > 1:
+                        patch = get_patch(repo)
+                        if patch.strip() and _looks_like_successful_test_output(observation, command):
+                            if maybe_queue_refinement(response_text):
+                                break  # refinement queued — re-enter outer loop next iteration
+                            logs.append("\nAUTO_STOP:\nPatch exists and latest command looked like successful tests.")
+                            success = True
                             break
-                        logs.append("\nPATCH_READY:\nPatch exists and latest command exceeded the local command timeout.")
-                        success = True
-                        break
-                    if patch.strip() and step >= 8 and _looks_like_patch_review_command(command, result):
-                        if not _patch_covers_required_paths(patch, issue):
-                            # Required path not yet touched — keep working instead of accepting.
-                            continue
-                        if maybe_queue_refinement(response_text):
+                        if patch.strip() and result.timed_out:
+                            if maybe_queue_refinement(response_text):
+                                break
+                            logs.append("\nPATCH_READY:\nPatch exists and latest command exceeded the local command timeout.")
+                            success = True
                             break
-                        logs.append("\nPATCH_READY:\nPatch exists and latest command reviewed the diff/status.")
-                        success = True
-                        break
+                        if patch.strip() and step >= 8 and _looks_like_patch_review_command(command, result):
+                            if not _patch_covers_required_paths(patch, issue):
+                                # Required path not yet touched — keep working instead of accepting.
+                                continue
+                            if maybe_queue_refinement(response_text):
+                                break
+                            logs.append("\nPATCH_READY:\nPatch exists and latest command reviewed the diff/status.")
+                            success = True
+                            break
 
             if len(commands) > len(command_batch):
                 observations.append(

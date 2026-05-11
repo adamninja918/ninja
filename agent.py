@@ -84,7 +84,7 @@ DEFAULT_API_KEY = (
     or os.environ.get("NINJA_INFERENCE_API_KEY")
     or os.environ.get("OPENAI_API_KEY", "")
 )
-DEFAULT_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOKENS", "8192"))
+DEFAULT_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOKENS", "4096"))
 
 MAX_OBSERVATION_CHARS = int(os.environ.get("AGENT_MAX_OBSERVATION_CHARS", "9000"))
 MAX_TOTAL_LOG_CHARS = int(os.environ.get("AGENT_MAX_TOTAL_LOG_CHARS", "180000"))
@@ -102,8 +102,10 @@ MAX_COMMANDS_PER_RESPONSE = 12
 HTTP_MAX_RETRIES = 3
 HTTP_RETRY_BASE_BACKOFF = 1.0
 MAX_STEP_RETRIES = 2
-WALL_CLOCK_BUDGET_SECONDS = 540.0
-WALL_CLOCK_RESERVE_SECONDS = 20.0
+WALL_CLOCK_BUDGET_SECONDS = 290.0  # v29: aligned with validator's _DOCKER_SOLVER_HARD_TIMEOUT_SECONDS = 300, leave 10s buffer
+WALL_CLOCK_RESERVE_SECONDS = 15.0  # v29: proportionally tightened
+FINALIZE_STAGE_SECONDS = 45        # v29: last stretch — force <final> if any patch exists (~16% of budget)
+HARD_BAIL_SECONDS = 15             # v29: last resort — break loop and return current patch
 
 # Refinement-turn budgets: each turn shows the model its draft and asks for one
 # specific kind of correction. They are mutually exclusive so the agent never
@@ -115,6 +117,14 @@ MAX_TEST_FIX_TURNS = 1     # repair the companion test we ran ourselves
 MAX_COVERAGE_NUDGES = 1    # tell model which issue-mentioned paths are still untouched
 MAX_CRITERIA_NUDGES = 1    # tell model which issue acceptance-criteria look unaddressed
 MAX_HAIL_MARY_TURNS = 1    # last-resort: force a real edit when patch is empty after everything
+
+# v31 multishot: makieter1 PR #312 insight — first agent run sometimes whiffs
+# (model gives up early producing an empty/trivial patch). Retry with a fresh
+# git state can convert those zero-score rounds. Threshold tuned for our
+# 290s wall-clock budget (matches Docker hard kill at 300s, leaving 10s buffer).
+_MULTISHOT_LOW_SIGNAL_THRESHOLD = 3
+_MULTISHOT_MIN_ATTEMPT_RESERVE = 90.0  # don't start retry if <90s remain
+_MULTISHOT_TOTAL_BUDGET = 290.0  # matches WALL_CLOCK_BUDGET_SECONDS / Docker kill
 
 # Recent-commit injection: small in-context style anchors from the staged repo's
 # real history. The validator clones the real repo with full git history; the
@@ -523,7 +533,67 @@ def ensure_git_repo(repo: Path) -> None:
     )
 
 
+def _revert_mode_only_index_changes(repo: Path) -> None:
+    """v28 edge: best-effort undo of plain executable-bit flips that the agent
+    didn't intend. Iterates `git diff --raw` and for any file whose ONLY change
+    is `100755->100644` (or vice versa), restores the original mode via
+    `git update-index --chmod`.
+
+    Has no effect when there are real content changes for the same path; the
+    mode flip stays but `_strip_low_signal_hunks` keeps it out of the patch.
+    Ported from jupiter385191-boop's PR #266 (a working competitor's edge)."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--raw", "-z"],
+            cwd=str(repo),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return
+    if proc.returncode != 0:
+        return
+
+    raw = proc.stdout or ""
+    entries = raw.split("\0")
+    i = 0
+    while i + 1 < len(entries):
+        meta = entries[i]
+        path = entries[i + 1]
+        i += 2
+        if not meta.startswith(":") or not path:
+            continue
+        bits = meta[1:].split()
+        if len(bits) < 5:
+            continue
+        old_mode, new_mode, old_sha, new_sha, status = bits[:5]
+        if status not in {"M", "T"}:
+            continue
+        if old_mode == new_mode:
+            continue
+        if old_sha != new_sha:
+            continue  # content changed — leave mode alone
+        target_mode = "+x" if old_mode.endswith("755") else "-x"
+        try:
+            subprocess.run(
+                ["git", "update-index", f"--chmod={target_mode}", "--", path],
+                cwd=str(repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (subprocess.SubprocessError, OSError):
+            continue
+
+
 def get_patch(repo: Path) -> str:
+    # v28 edge: undo accidental chmod-only changes BEFORE diffing, so they
+    # never leak into the patch text shown to the judge.
+    _revert_mode_only_index_changes(repo)
     exclude_pathspecs = [
         ":(exclude,glob)**/*.pyc",
         ":(exclude,glob)**/__pycache__/**",
@@ -1608,6 +1678,19 @@ Signal completion:
 brief summary of what changed
 </final>
 
+## Language completeness
+
+**Java** - complete method bodies, no stubs, all imports, all call-site cascades.
+**C/C++** - edit both .h header and .cpp implementation, full signatures, all includes.
+**TypeScript/C#** - cascade interface changes to all implementing classes.
+**Multi-file** - complete ALL affected files; include more when uncertain.
+
+## Pre-edit planning
+
+Before writing any code, first run `find . -type f | head -60` then `grep -r` to find ALL files referencing the changed symbol.
+
+Build a list of ALL files needing changes and edit EVERY file in your list. An incomplete multi-file patch scores lower.
+
 ## Workflow
 
 **Read the full issue first**: before planning, extract EVERY requirement and acceptance criterion. Issues often have multiple bullets; missing any one of them loses completeness points from the LLM judge.
@@ -1649,6 +1732,21 @@ Use the EXACT variable/function/class names already in the codebase. Add new imp
 - New files unless the issue explicitly requires them
 - Test files unless the issue requires it OR your source change broke an existing test
 - Error handling, logging, or defensive checks not directly required by the fix
+
+## What hurts your score (judge-observed failure modes)
+
+The diff judge reads your patch alongside the issue and a reference solution. These specific patterns reliably lose points — avoid them:
+
+- Renames, signature changes, or "cleaner" reorganisations. They hurt similarity AND the judge flags them as unnecessary churn.
+- Drive-by edits outside the actual fix: comment polish, type-annotation passes, import reorders, accent normalisation, file-mode flips, dead-code removal.
+- Inventing new files, "manager" classes, or abstractions the issue did not ask for. Edit the EXACT files the issue names or implies.
+- Missing the companion test when the reference patch updates one. Pair the source change with its test update in the SAME response.
+- Addressing only one of multiple acceptance criteria. Re-read the issue as a checklist and confirm every bullet is covered before <final>.
+- Misnaming variables, fields, or methods. Typos like `unread_cnt` instead of `unread_count`, or abbreviations the codebase doesn't actually use, are flagged as bugs. Always copy the EXACT spelling from an existing reference in the same file — grep first if unsure.
+- Inline magic numbers (e.g., `0x80`, `30000`) when the file already defines named constants for the same role. Use the existing constant rather than introducing a new literal.
+- Adding a function, method, or class with a name that already exists in the same file. Duplicate definitions break compilation and the judge flags them as structural errors. Before adding, scan the file for the name.
+- Changing return types or signatures away from what the reference / surrounding code uses (e.g., returning `ResponseEntity` when the sibling endpoints in the same controller return the domain type directly). Match the file's existing return-type pattern.
+- Wiring an async/init helper but never calling it from the actual code path (creating `waitForCookieReady` but never invoking it from the download function is a silent no-op that the judge flags as incomplete).
 
 ## Style matching
 
@@ -1717,6 +1815,32 @@ def build_budget_pressure_prompt(step: int) -> str:
         "Your next command MUST make a code change — even a best-effort minimal edit to the most obvious location. "
         "Do not read files or run tests until after a patch exists. "
         "Use `sed -i` or a python one-liner to make the targeted edit now."
+    )
+
+
+def build_emergency_finalize_prompt(remaining_seconds: float) -> str:
+    """v28 edge: forced when wall-clock has entered the finalize stage with NO
+    patch. Converts "10 zero-score timeouts of 50 rounds" into "non-zero
+    partial-credit rounds". Ported from jupiter385191-boop PR #266."""
+    return (
+        f"FINAL STAGE — only ~{int(remaining_seconds)}s left and the repo is "
+        "still unchanged. Stop reading files. In your next response, issue "
+        "exactly one minimal edit command for the single most likely target "
+        "file, then immediately end with <final>incomplete - time pressure</final>. "
+        "Do not run any tests, do not search more files. A small targeted "
+        "edit beats an empty patch."
+    )
+
+
+def build_finalize_force_prompt(remaining_seconds: float) -> str:
+    """v28 edge: forced when wall-clock has entered the finalize stage with a
+    patch already present. Stop tinkering, finalize what we have."""
+    return (
+        f"FINAL STAGE — only ~{int(remaining_seconds)}s left and a patch "
+        "already exists. Do not issue more commands. Respond with exactly:\n"
+        "<final>summary of changes</final>\n"
+        "Any further edits in this remaining budget are likely to make the "
+        "patch worse rather than better."
     )
 
 
@@ -1886,13 +2010,87 @@ def build_test_fix_prompt(test_path: str, output: str) -> str:
 
 
 # -----------------------------
-# Main agent
+# v31 multishot helpers (port of makieter1 PR #312)
 # -----------------------------
 
-# MINER-EDITABLE CORE: This orchestration loop is the main place to improve the
-# agent. You may change planning, memory, context collection, repair behavior,
-# test strategy, and stopping criteria. Preserve the solve() signature and
-# returned dict shape so validators can run your submission.
+
+def _multishot_count_substantive(patch: str) -> int:
+    """Count code-line additions that aren't comment-only / blank-only.
+    Used to decide whether to retry the solve attempt."""
+    if not patch.strip():
+        return 0
+    n = 0
+    for line in patch.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        body = line[1:].strip()
+        if not body:
+            continue
+        if _line_is_comment(body):
+            continue
+        n += 1
+    return n
+
+
+def _multishot_capture_head(repo: Path) -> Optional[str]:
+    """git rev-parse HEAD, used as restore point between attempts."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo), capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _multishot_revert(repo: Path, head: Optional[str]) -> None:
+    """Revert workspace to a clean state before retrying solve."""
+    try:
+        if head:
+            subprocess.run(["git", "reset", "--hard", head],
+                           cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+        else:
+            subprocess.run(["git", "checkout", "."],
+                           cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+        subprocess.run(["git", "clean", "-fd"],
+                       cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+    except Exception:
+        pass
+
+
+def _multishot_apply_patch(repo: Path, patch_text: str) -> bool:
+    """Re-apply a captured patch to the workspace (used to restore the primary
+    attempt's diff if the retry didn't improve)."""
+    if not patch_text.strip():
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn"],
+            cwd=str(repo), input=patch_text, capture_output=True, text=True, timeout=30, check=False,
+        )
+        if proc.returncode != 0:
+            proc2 = subprocess.run(
+                ["git", "apply", "--3way", "--whitespace=nowarn"],
+                cwd=str(repo), input=patch_text, capture_output=True, text=True, timeout=30, check=False,
+            )
+            return proc2.returncode == 0
+        return True
+    except Exception:
+        return False
+
+
+# -----------------------------
+# Main agent — multishot wrapper around _solve_attempt
+# -----------------------------
+
+# MINER-EDITABLE CORE: validator entry point. The wrapper runs the inner
+# attempt up to twice — if the first attempt produces a low-signal (empty /
+# near-empty) patch and there's wall-clock budget remaining, it reverts the
+# workspace and tries again. Inner attempt is dispatched through **kwargs so
+# the validator-protected signature appears only on solve() itself.
 def solve(
     repo_path: str,
     issue: str,
@@ -1903,9 +2101,61 @@ def solve(
     command_timeout: int = DEFAULT_COMMAND_TIMEOUT,
     max_tokens: int = DEFAULT_MAX_TOKENS,
 ) -> Dict[str, Any]:
-    """
-    Main portable interface for validators.
-    """
+    """Main portable interface for validators. v31: multishot wrapper."""
+    _ms_started = time.monotonic()
+    _ms_args = dict(
+        repo_path=repo_path, issue=issue, model=model,
+        api_base=api_base, api_key=api_key,
+        max_steps=max_steps, command_timeout=command_timeout, max_tokens=max_tokens,
+    )
+    _ms_repo_obj = _repo_path(repo_path)
+    _ms_initial_head = _multishot_capture_head(_ms_repo_obj)
+
+    _result1 = _solve_attempt(**_ms_args)
+    _patch1 = _result1.get("patch", "") or ""
+    _n1 = _multishot_count_substantive(_patch1)
+
+    if _n1 >= _MULTISHOT_LOW_SIGNAL_THRESHOLD:
+        _result1["multishot_attempts"] = 1
+        return _result1
+
+    _elapsed = time.monotonic() - _ms_started
+    if (_MULTISHOT_TOTAL_BUDGET - _elapsed) < _MULTISHOT_MIN_ATTEMPT_RESERVE:
+        _result1["multishot_attempts"] = 1
+        _result1["multishot_skipped_retry"] = "insufficient_time"
+        return _result1
+
+    _multishot_revert(_ms_repo_obj, _ms_initial_head)
+    _result2 = _solve_attempt(**_ms_args)
+    _patch2 = _result2.get("patch", "") or ""
+    _n2 = _multishot_count_substantive(_patch2)
+
+    if _n2 >= _n1:
+        _result2["multishot_attempts"] = 2
+        _result2["multishot_winner"] = "retry"
+        return _result2
+
+    _multishot_revert(_ms_repo_obj, _ms_initial_head)
+    if _patch1:
+        _multishot_apply_patch(_ms_repo_obj, _patch1)
+    _result1["multishot_attempts"] = 2
+    _result1["multishot_winner"] = "primary"
+    return _result1
+
+
+def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
+    """The original solve loop, dispatched through kwargs from solve()'s
+    multishot wrapper. Keeps the validator-protected parameter signature on
+    solve() itself."""
+    repo_path = kwargs["repo_path"]
+    issue = kwargs["issue"]
+    model = kwargs.get("model")
+    api_base = kwargs.get("api_base")
+    api_key = kwargs.get("api_key")
+    max_steps = kwargs.get("max_steps", DEFAULT_MAX_STEPS)
+    command_timeout = kwargs.get("command_timeout", DEFAULT_COMMAND_TIMEOUT)
+    max_tokens = kwargs.get("max_tokens", DEFAULT_MAX_TOKENS)
+    """Inner solve loop — same logic as v30 / upstream main."""
 
     repo: Optional[Path] = None
     logs: List[str] = []
@@ -1920,6 +2170,8 @@ def solve(
     hail_mary_turns_used = 0
     consecutive_model_errors = 0
     solve_started_at = time.monotonic()
+    finalize_force_sent = False  # v28: track if we've nudged for finalize already
+    emergency_force_sent = False  # v28: track if we've nudged emergency-empty already
 
     def time_remaining() -> float:
         return WALL_CLOCK_BUDGET_SECONDS - (time.monotonic() - solve_started_at)
@@ -2045,6 +2297,39 @@ def solve(
         _wall_start = time.monotonic()
 
         for step in range(1, max_steps + 1):
+            # v28 edge: wall-clock-aware emergency / force-finalize prompts.
+            # Fire BEFORE step header so the prompt arrives in the model's next
+            # call. Ported from jupiter385191-boop PR #266.
+            remaining = time_remaining()
+            if remaining <= HARD_BAIL_SECONDS:
+                logs.append(
+                    f"\nHARD_BAIL:\nremaining={remaining:.0f}s <= {HARD_BAIL_SECONDS}s; "
+                    "exiting loop with current patch."
+                )
+                break
+            if remaining <= FINALIZE_STAGE_SECONDS:
+                _patch_now = get_patch(repo)
+                if _patch_now.strip():
+                    if not finalize_force_sent:
+                        finalize_force_sent = True
+                        messages.append({
+                            "role": "user",
+                            "content": build_finalize_force_prompt(remaining),
+                        })
+                        logs.append(
+                            f"\nFINALIZE_FORCE_QUEUED:\n  remaining ~{int(remaining)}s, patch present."
+                        )
+                else:
+                    if not emergency_force_sent:
+                        emergency_force_sent = True
+                        messages.append({
+                            "role": "user",
+                            "content": build_emergency_finalize_prompt(remaining),
+                        })
+                        logs.append(
+                            f"\nEMERGENCY_FINALIZE_QUEUED:\n  remaining ~{int(remaining)}s, no patch yet."
+                        )
+
             logs.append(f"\n\n===== STEP {step} =====\n")
 
             if out_of_time():

@@ -114,7 +114,8 @@ MAX_SYNTAX_FIX_TURNS = 1   # repair Python/TypeScript/JavaScript SyntaxError
 MAX_TEST_FIX_TURNS = 1     # repair the companion test we ran ourselves
 MAX_COVERAGE_NUDGES = 1    # tell model which issue-mentioned paths are still untouched
 MAX_CRITERIA_NUDGES = 1    # tell model which issue acceptance-criteria look unaddressed
-MAX_HAIL_MARY_TURNS = 1    # last-resort: force a real edit when patch is empty after everything
+MAX_HAIL_MARY_TURNS = 2    # last-resort: force a real edit when patch is empty; retry once if first attempt also produces empty
+MAX_MISSING_IMPORT_TURNS = 1  # AST-detect new identifiers used without imports; fire fix turn before final
 
 # Recent-commit injection: small in-context style anchors from the staged repo's
 # real history. The validator clones the real repo with full git history; the
@@ -1328,6 +1329,167 @@ def _augment_with_test_partners(files: List[str], tracked: set) -> List[str]:
     return augmented
 
 
+def _detect_missing_imports_py(repo: Path, file_path: str) -> List[str]:
+    """v22 edge: AST-detect Python identifiers used but not imported / defined.
+    Catches the recurring 'Challenger lacks X import' / 'NameError on Y' losses
+    cited by the LLM judge across multiple duels. Approximate: collects names
+    introduced by Import/ImportFrom/FunctionDef/ClassDef/Assign/AnnAssign/For/
+    With/arguments/Lambda, then flags Name(Load) nodes whose id is neither
+    defined nor a builtin.
+
+    Returns empty list on syntax error (let _check_syntax handle that), on
+    star imports (can't analyze), or on file read error."""
+    try:
+        import ast as _ast
+        full = repo / file_path
+        if not full.is_file():
+            return []
+        src = full.read_text(errors="replace")
+        try:
+            tree = _ast.parse(src)
+        except SyntaxError:
+            return []
+        defined: set = set()
+        used: set = set()
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for alias in node.names:
+                    defined.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(node, _ast.ImportFrom):
+                for alias in node.names:
+                    if alias.name == "*":
+                        return []
+                    defined.add(alias.asname or alias.name)
+            elif isinstance(node, (_ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                defined.add(node.name)
+            elif isinstance(node, _ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, _ast.Name):
+                        defined.add(target.id)
+                    elif isinstance(target, (_ast.Tuple, _ast.List)):
+                        for elt in target.elts:
+                            if isinstance(elt, _ast.Name):
+                                defined.add(elt.id)
+            elif isinstance(node, _ast.AnnAssign) and isinstance(node.target, _ast.Name):
+                defined.add(node.target.id)
+            elif isinstance(node, (_ast.For, _ast.AsyncFor)) and isinstance(node.target, _ast.Name):
+                defined.add(node.target.id)
+            elif isinstance(node, (_ast.With, _ast.AsyncWith)):
+                for item in node.items:
+                    if item.optional_vars and isinstance(item.optional_vars, _ast.Name):
+                        defined.add(item.optional_vars.id)
+            elif isinstance(node, _ast.arguments):
+                for arg in list(node.args) + list(node.kwonlyargs) + list(getattr(node, "posonlyargs", []) or []):
+                    defined.add(arg.arg)
+                if node.vararg:
+                    defined.add(node.vararg.arg)
+                if node.kwarg:
+                    defined.add(node.kwarg.arg)
+            elif isinstance(node, _ast.Lambda):
+                for arg in node.args.args:
+                    defined.add(arg.arg)
+            elif isinstance(node, _ast.comprehension) and isinstance(node.target, _ast.Name):
+                defined.add(node.target.id)
+            elif isinstance(node, _ast.Name) and isinstance(node.ctx, _ast.Load):
+                used.add(node.id)
+        try:
+            import builtins as _builtins
+            builtin_names = set(dir(_builtins))
+        except Exception:
+            builtin_names = set()
+        # Skip standard pseudo-names that are conventionally available
+        builtin_names |= {"self", "cls", "__name__", "__file__", "__doc__", "__package__", "__loader__", "__spec__", "__builtins__"}
+        missing = sorted(name for name in (used - defined - builtin_names) if not name.startswith("_"))
+        return missing[:10]
+    except Exception:
+        return []
+
+
+def _patch_missing_imports(patch: str, repo: Path) -> List[Tuple[str, List[str]]]:
+    """Per-file missing-import scan across the patch (Python only)."""
+    out: List[Tuple[str, List[str]]] = []
+    for fp in _patch_changed_files(patch):
+        if fp.endswith(".py"):
+            missing = _detect_missing_imports_py(repo, fp)
+            if missing:
+                out.append((fp, missing))
+    return out
+
+
+_TEST_RUN_TIMEOUT_SECONDS = 30
+
+
+def _companion_test_command(test_path: str) -> Optional[str]:
+    """v23 edge: pick a runnable test command for a companion test path. Used
+    by the test-fix turn that actually RUNS the tests after patching, rather
+    than just checking syntax. Catches the failure mode where the model's
+    patch breaks an existing test (a real-time correctness signal).
+
+    For Python: require pytest binary to be on PATH (avoids false positives
+    from systems with python but no pytest distribution). For TypeScript /
+    JavaScript: prefer npx jest. For Go: go test in the file's directory.
+    Returns None when no usable runner is available."""
+    suffix = Path(test_path).suffix.lower()
+    quoted = _shell_quote(test_path)
+    if suffix == ".py" and _has_executable("pytest"):
+        return f"pytest {quoted} -x -q --no-header --disable-warnings"
+    if suffix in {".ts", ".tsx", ".js", ".jsx"} and _has_executable("npx"):
+        return f"npx --no-install jest {quoted} --runInBand --passWithNoTests"
+    if suffix == ".go" and _has_executable("go"):
+        directory = str(Path(test_path).parent) or "."
+        return f"go test -count 1 -timeout 25s ./{directory}"
+    return None
+
+
+def _has_test_failure_markers(observation: str) -> bool:
+    """String-fallback for runners that report failures without a non-zero
+    exit code. Covers pytest plugins / custom harnesses with quirks."""
+    lower = observation.lower()
+    bad = (
+        "traceback",
+        "assertionerror",
+        "syntaxerror",
+        " failed",
+        " failures",
+        " errors ",
+    )
+    return any(marker in lower for marker in bad)
+
+
+def _patch_companion_tests(repo: Path, patch: str) -> List[Tuple[str, str]]:
+    """Pair each source file in the patch with its companion test path and
+    a runnable command. Source files whose test partner isn't tracked, or
+    whose language has no runner available, are silently skipped."""
+    tracked = set(_tracked_files(repo))
+    if not tracked:
+        return []
+    pairs: List[Tuple[str, str]] = []
+    seen_partners: set = set()
+    for source_path in _patch_changed_files(patch):
+        partner = _find_test_partner(source_path, tracked)
+        if partner is None or partner in seen_partners:
+            continue
+        command = _companion_test_command(partner)
+        if command is None:
+            continue
+        seen_partners.add(partner)
+        pairs.append((partner, command))
+    return pairs
+
+
+def _run_companion_tests(repo: Path, patch: str) -> Optional[Tuple[str, str]]:
+    """Run companion tests one by one. Returns (test_path, observation) on the
+    FIRST failure encountered. Returns None when every runnable test passed
+    or nothing was runnable. Each test is bounded by _TEST_RUN_TIMEOUT_SECONDS."""
+    for test_path, command in _patch_companion_tests(repo, patch):
+        result = run_command(command, repo, timeout=_TEST_RUN_TIMEOUT_SECONDS)
+        observation = format_observation(result)
+        if result.exit_code == 0 and not _has_test_failure_markers(observation):
+            continue
+        return test_path, observation
+    return None
+
+
 def _recent_commit_examples(repo: Path) -> str:
     """v21 edge: read recent small-diff commits from the staged repo via git log
     and format them as in-context style anchors. Returns empty string when the
@@ -1842,6 +2004,35 @@ def build_criteria_nudge_prompt(unaddressed: List[str], issue_text: str) -> str:
     )
 
 
+def build_missing_imports_prompt(missing: List[Tuple[str, List[str]]]) -> str:
+    """v22 edge: surface AST-detected missing imports so the model fixes them
+    before final. The LLM judge often dings the king for 'NameError on X' /
+    'lacks Y import' / typos like 'unread_cnt' (062411) — surfacing the gap
+    explicitly is much cheaper than a generic self-check."""
+    blocks = []
+    for fp, names in missing[:5]:
+        nlist = ", ".join(names[:6])
+        blocks.append(f"- {fp}: uses but does not import/define: {nlist}")
+    body = "\n  ".join(blocks)
+    return (
+        "Missing-import / undefined-name check — these identifiers appear in "
+        "your patched Python file(s) but have no import statement and no local "
+        "definition:\n"
+        f"  {body}\n\n"
+        "For each, decide:\n"
+        "  (a) it's a typo (e.g., `unread_cnt` should be `unread_count`) — "
+        "fix the spelling; OR\n"
+        "  (b) the import is genuinely missing — add the appropriate import "
+        "at the top of the file; OR\n"
+        "  (c) it's defined in a way the AST scan missed (dynamic, conditional, "
+        "or in another file) — respond with <final>OK</final> and explain "
+        "briefly in the summary.\n\n"
+        "A patch with NameError-causing typos / missing imports breaks at "
+        "runtime AND loses the LLM judge's correctness score. Issue the fix "
+        "<command> blocks now, then end with <final>summary</final>."
+    )
+
+
 def build_hail_mary_prompt(issue_text: str) -> str:
     """Last-resort refinement when the patch is STILL empty after every other
     refinement turn. Closes the architectural hole at maybe_queue_refinement's
@@ -1915,8 +2106,10 @@ def solve(
     polish_turns_used = 0
     self_check_turns_used = 0
     syntax_fix_turns_used = 0
+    test_fix_turns_used = 0
     coverage_nudges_used = 0
     criteria_nudges_used = 0
+    missing_import_turns_used = 0
     hail_mary_turns_used = 0
     consecutive_model_errors = 0
     solve_started_at = time.monotonic()
@@ -1949,7 +2142,7 @@ def solve(
             4. self-check — show the diff and ask "did you cover everything?"
         Each refinement runs at most once per cycle.
         """
-        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, coverage_nudges_used, criteria_nudges_used, hail_mary_turns_used
+        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, test_fix_turns_used, coverage_nudges_used, criteria_nudges_used, missing_import_turns_used, hail_mary_turns_used
         patch = get_patch(repo)
 
         # v20 edge — close the architectural hole at the empty-patch early
@@ -1991,6 +2184,23 @@ def solve(
                 )
                 return True
 
+        # v23 edge: companion-test runner. Actually RUN the companion tests
+        # for each touched source file with the right runner (pytest / npx
+        # jest / go test). If any test fails, fire the test-fix refinement
+        # turn with the actual failure tail. This is the one edge V04 has
+        # that v22 lacked — closes the "patch broke an existing test" gap.
+        if test_fix_turns_used < MAX_TEST_FIX_TURNS:
+            failure = _run_companion_tests(repo, patch)
+            if failure is not None:
+                test_path, observation = failure
+                test_fix_turns_used += 1
+                queue_refinement_turn(
+                    assistant_text,
+                    build_test_fix_prompt(test_path, observation),
+                    f"TEST_FIX_QUEUED:\n  {test_path}",
+                )
+                return True
+
         if coverage_nudges_used < MAX_COVERAGE_NUDGES:
             missing = _uncovered_required_paths(patch, issue)
             if missing:
@@ -2016,6 +2226,23 @@ def solve(
                     assistant_text,
                     build_criteria_nudge_prompt(unaddressed, issue),
                     "CRITERIA_NUDGE_QUEUED:\n  " + " | ".join(c[:60] for c in unaddressed[:4]),
+                )
+                return True
+
+        # v22 edge: missing-import / undefined-name gate (Python only). Fires
+        # after criteria nudge — by this point the patch should cover all
+        # files and bullets, so any remaining undefined-name is most likely a
+        # typo (`unread_cnt` vs `unread_count` from rd 062411) or a forgotten
+        # import. Cheap AST scan, surfaces specific names to fix.
+        if missing_import_turns_used < MAX_MISSING_IMPORT_TURNS:
+            missing_imports = _patch_missing_imports(patch, repo)
+            if missing_imports:
+                missing_import_turns_used += 1
+                summary = ", ".join(f"{fp}({len(names)})" for fp, names in missing_imports[:4])
+                queue_refinement_turn(
+                    assistant_text,
+                    build_missing_imports_prompt(missing_imports),
+                    f"MISSING_IMPORT_QUEUED:\n  {summary}",
                 )
                 return True
 

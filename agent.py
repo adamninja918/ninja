@@ -52,6 +52,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -89,10 +90,10 @@ DEFAULT_MAX_TOKENS = int(os.environ.get("AGENT_MAX_TOKENS", "8192"))
 MAX_OBSERVATION_CHARS = int(os.environ.get("AGENT_MAX_OBSERVATION_CHARS", "9000"))
 MAX_TOTAL_LOG_CHARS = int(os.environ.get("AGENT_MAX_TOTAL_LOG_CHARS", "180000"))
 MAX_CONVERSATION_CHARS = 80000
-MAX_PRELOADED_CONTEXT_CHARS = 32000
-MAX_PRELOADED_FILES = 10
-MAX_NO_COMMAND_REPAIRS = 3
-MAX_COMMANDS_PER_RESPONSE = 12
+MAX_PRELOADED_CONTEXT_CHARS = 36000
+MAX_PRELOADED_FILES = 12
+MAX_NO_COMMAND_REPAIRS = 2
+MAX_COMMANDS_PER_RESPONSE = 15
 
 # Anti-whiff knobs. Empty patches score zero on baseline-similarity, so any
 # transient model error or stuck loop directly costs us rounds. Be aggressive
@@ -102,7 +103,7 @@ MAX_COMMANDS_PER_RESPONSE = 12
 HTTP_MAX_RETRIES = 3
 HTTP_RETRY_BASE_BACKOFF = 1.0
 MAX_STEP_RETRIES = 2
-WALL_CLOCK_BUDGET_SECONDS = 540.0
+WALL_CLOCK_BUDGET_SECONDS = 255.0  # slightly smaller limit for better safety
 WALL_CLOCK_RESERVE_SECONDS = 20.0
 
 # Refinement-turn budgets: each turn shows the model its draft and asks for one
@@ -114,7 +115,11 @@ MAX_SYNTAX_FIX_TURNS = 1   # repair Python/TypeScript/JavaScript SyntaxError
 MAX_TEST_FIX_TURNS = 1     # repair the companion test we ran ourselves
 MAX_COVERAGE_NUDGES = 1    # tell model which issue-mentioned paths are still untouched
 MAX_CRITERIA_NUDGES = 1    # tell model which issue acceptance-criteria look unaddressed
-MAX_HAIL_MARY_TURNS = 1    # last-resort: force a real edit when patch is empty after everything
+MAX_HAIL_MARY_TURNS = 2    # raised from 1: literal-empty + near-empty + missing-paths can each fire one hail-mary
+MIN_SUBSTANTIVE_ADDED_LINES = 3  # below this, patch is near-empty (blank/comment only) → hail-mary
+MAX_TOTAL_REFINEMENT_TURNS = 2  # ninjaking66 PR#268 insight: chained refinements blow time budget;
+                                # cap total refinement turns across all gates (hail-mary excepted)
+_STYLE_HINT_BUDGET = 600   # VladaWebDev PR#250: cap on detected-style block in preloaded context
 
 # Recent-commit injection: small in-context style anchors from the staged repo's
 # real history. The validator clones the real repo with full git history; the
@@ -143,6 +148,14 @@ DANGEROUS_PATTERNS = [
     r"\bnft\b",
     r"\bchown\s+-R\s+/",
     r"\bchmod\s+-R\s+777\s+/",
+    r"\bcurl\b",
+    r"\bwget\b",
+    r"\bscp\b",
+    r"\brsync\b",
+    r"\bssh\b",
+    r"\bnc\b",
+    r"\bncat\b",
+    r"\btelnet\b",
 ]
 
 
@@ -194,6 +207,53 @@ def _truncate(text: str, max_chars: int) -> str:
         + " chars]...\n\n"
         + text[-half:]
     )
+
+
+_ERROR_MARKERS: Tuple[str, ...] = (
+    "Traceback (most recent call last)",
+    "AssertionError",
+    "TypeError",
+    "ValueError",
+    "KeyError",
+    "AttributeError",
+    "ImportError",
+    "ModuleNotFoundError",
+    "SyntaxError",
+    "RuntimeError",
+    "FAIL ",
+    "FAILED ",
+    "error:",
+    "Error:",
+    "panic:",
+)
+
+
+def _truncate_around_error(text: str, max_chars: int) -> str:
+    """Like _truncate() but centers the window on the first known error marker
+    when one would otherwise be lost in the middle of a long observation.
+
+    Long test output (pytest, compiler errors) places the actual error between
+    the "collected N tests" header and the summary footer — both ends visible
+    under head/tail splitting, but the failure body itself dropped. Centering
+    on the first marker preserves the actionable signal. Falls through to
+    plain head/tail when no marker is found or when the marker already falls
+    within the head half.
+    """
+    if len(text) <= max_chars:
+        return text
+    first_marker = -1
+    for marker in _ERROR_MARKERS:
+        idx = text.find(marker)
+        if idx >= 0 and (first_marker < 0 or idx < first_marker):
+            first_marker = idx
+    half = max_chars // 2
+    if first_marker < 0 or first_marker < half or first_marker > len(text) - half:
+        return _truncate(text, max_chars)
+    start = max(0, first_marker - max_chars // 3)
+    end = min(len(text), start + max_chars)
+    prefix = "" if start == 0 else f"...[head {start} chars]...\n"
+    suffix = "" if end == len(text) else f"\n...[tail {len(text) - end} chars]..."
+    return prefix + text[start:end] + suffix
 
 
 def _safe_join_logs(logs: List[str]) -> str:
@@ -413,8 +473,8 @@ def run_command(command: str, cwd: Path, timeout: int = DEFAULT_COMMAND_TIMEOUT)
         return CommandResult(
             command=command,
             exit_code=proc.returncode,
-            stdout=_truncate(proc.stdout or "", MAX_OBSERVATION_CHARS),
-            stderr=_truncate(proc.stderr or "", MAX_OBSERVATION_CHARS),
+            stdout=_truncate_around_error(proc.stdout or "", MAX_OBSERVATION_CHARS),
+            stderr=_truncate_around_error(proc.stderr or "", MAX_OBSERVATION_CHARS),
             duration_sec=time.time() - start,
         )
 
@@ -429,8 +489,10 @@ def run_command(command: str, cwd: Path, timeout: int = DEFAULT_COMMAND_TIMEOUT)
         return CommandResult(
             command=command,
             exit_code=124,
-            stdout=_truncate(stdout, MAX_OBSERVATION_CHARS),
-            stderr=_truncate(stderr + f"\nCommand timed out after {timeout}s.", MAX_OBSERVATION_CHARS),
+            stdout=_truncate_around_error(stdout, MAX_OBSERVATION_CHARS),
+            stderr=_truncate_around_error(
+                stderr + f"\nCommand timed out after {timeout}s.", MAX_OBSERVATION_CHARS
+            ),
             duration_sec=time.time() - start,
             timed_out=True,
         )
@@ -570,6 +632,34 @@ def get_patch(repo: Path) -> str:
     return _strip_low_signal_hunks(cleaned)
 
 
+def _validate_patch_applies(repo: Path, patch: str) -> Optional[str]:
+    """Return None if the unified diff is a valid description of the current
+    working-tree delta vs HEAD; else return a short error tail.
+
+    Uses `git apply --check --reverse` which is read-only and bounded to 8s.
+    Empty patches are treated as valid — the hail-mary path owns that case.
+    Any infrastructure failure degrades to None so this never blocks shipping.
+    """
+    if not patch.strip():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "apply", "--check", "--reverse", "-"],
+            cwd=str(repo),
+            input=patch,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=8,
+        )
+    except Exception:
+        return None
+    if proc.returncode == 0:
+        return None
+    err = (proc.stderr or "").strip()
+    return err[-600:] if err else "git apply --check returned non-zero"
+
+
 def _strip_mode_only_file_diffs(diff_output: str) -> str:
     if not diff_output.strip():
         return diff_output
@@ -604,6 +694,105 @@ def _should_skip_patch_path(relative_path: str) -> bool:
     if path.suffix == ".pyc":
         return True
     return any(part in {"__pycache__", ".pytest_cache", "node_modules", ".git"} for part in path.parts)
+
+
+def _prune_offtopic_hunks(
+    repo: Path,
+    patch: str,
+    issue_text: str,
+    max_drop_ratio: float = 0.30,
+) -> Tuple[str, List[str]]:
+    """Return (filtered_patch, dropped_file_summaries).
+
+    Scores each file block in the patch by overlap with issue content:
+      +8 if the file's path appears in the issue's explicit path mentions.
+      +5 per backtick-wrapped identifier from the issue found in the block.
+      +3 per issue term (from _issue_terms) found in the block's added lines.
+    File blocks scoring 0 across all their hunks are dropped. To avoid gutting
+    a legitimately sweeping refactor, at most floor(max_drop_ratio * total_files)
+    files are dropped. If dropping would leave an empty patch the original is
+    returned unchanged.
+
+    Dropped files are reverted in the working tree via `git checkout` so the
+    on-disk state matches the returned filtered patch. Pure text processing —
+    no LLM call, negligible wall-clock cost.
+    """
+    if not patch.strip():
+        return patch, []
+
+    issue_paths = set(_extract_issue_path_mentions(issue_text))
+    issue_idents = set(_BACKTICK_IDENT_RE.findall(issue_text))
+    issue_terms_list = _issue_terms(issue_text)
+
+    blocks = re.split(r"(?=^diff --git )", patch, flags=re.MULTILINE)
+    file_blocks: List[Tuple[str, str]] = []  # (relative_path, block_text)
+    for block in blocks:
+        if not block:
+            continue
+        m = re.match(r"diff --git a/(.+?) b/(.+?)(?:\n|$)", block)
+        if not m:
+            file_blocks.append(("", block))
+            continue
+        file_blocks.append((m.group(2), block))
+
+    total_files = len(file_blocks)
+    max_drop = max(0, int(total_files * max_drop_ratio))
+
+    def _score_file_block(relative_path: str, block_text: str) -> int:
+        score = 0
+        normalized = relative_path.strip("./")
+        if any(normalized == p or normalized.endswith("/" + p) or p.endswith("/" + normalized)
+               for p in issue_paths):
+            score += 8
+        block_lower = block_text.lower()
+        added_lines = " ".join(
+            line[1:] for line in block_text.splitlines()
+            if line.startswith("+") and not line.startswith("+++")
+        ).lower()
+        for ident in issue_idents:
+            if ident.lower() in block_lower:
+                score += 5
+        for term in issue_terms_list:
+            if term in added_lines:
+                score += 3
+        return score
+
+    scored_blocks = [
+        (_score_file_block(rp, bt), rp, bt)
+        for rp, bt in file_blocks
+    ]
+
+    zero_score = [(rp, bt) for s, rp, bt in scored_blocks if s == 0 and rp]
+    to_drop = zero_score[:max_drop]
+    if not to_drop:
+        return patch, []
+
+    drop_set = {rp for rp, _ in to_drop}
+    kept_blocks = [bt for _s, rp, bt in scored_blocks if rp not in drop_set]
+    if not kept_blocks:
+        return patch, []
+
+    filtered = "".join(kept_blocks)
+    if not filtered.strip():
+        return patch, []
+
+    # Revert dropped files in working tree so git diff matches filtered patch.
+    for relative_path in drop_set:
+        try:
+            subprocess.run(
+                ["git", "checkout", "--", relative_path],
+                cwd=str(repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    dropped_summaries = [f"{rp} (score=0)" for rp, _ in to_drop]
+    return filtered, dropped_summaries
 
 
 def get_repo_summary(repo: Path) -> str:
@@ -681,8 +870,83 @@ SECRETISH_PARTS = {
 }
 
 
-def build_preloaded_context(repo: Path, issue: str) -> str:
+_PROJECT_HINT_FILES = (
+    "package.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "setup.cfg",
+    "tox.ini",
+    "Makefile",
+    "go.mod",
+    "Cargo.toml",
+    "jest.config.js",
+    "vitest.config.ts",
+)
+
+
+def _project_hint_block(repo: Path, max_chars: int = 2600) -> str:
+    """Compact top-level verification hints: test scripts and build config.
+
+    This is intentionally separate from ranked source context. The model often
+    knows what to edit but wastes a turn guessing the right verification
+    command. A small manifest summary helps it pick targeted tests without
+    broad config-file exploration.
+    """
+    tracked = set(_tracked_files(repo))
+    blocks: List[str] = []
+
+    for relative_path in _PROJECT_HINT_FILES:
+        if relative_path not in tracked:
+            continue
+        full = (repo / relative_path).resolve()
+        try:
+            full.relative_to(repo.resolve())
+            data = full.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+
+        if relative_path == "package.json":
+            try:
+                parsed = json.loads(data)
+            except Exception:
+                parsed = {}
+            scripts = parsed.get("scripts") if isinstance(parsed, dict) else None
+            if isinstance(scripts, dict) and scripts:
+                interesting = {
+                    key: scripts[key]
+                    for key in sorted(scripts)
+                    if any(word in key.lower() for word in ("test", "check", "lint", "type", "build"))
+                }
+                if interesting:
+                    blocks.append(
+                        "### package.json scripts\n```json\n"
+                        + json.dumps(interesting, indent=2)[:900]
+                        + "\n```"
+                    )
+            continue
+
+        snippet = _truncate(data, 700)
+        if snippet.strip():
+            blocks.append(f"### {relative_path}\n```\n{snippet}\n```")
+
+        if len("\n\n".join(blocks)) >= max_chars:
+            break
+
+    if not blocks:
+        return ""
+    return _truncate(
+        "PROJECT TEST / BUILD HINTS (use these to pick the smallest real verification command):\n\n"
+        + "\n\n".join(blocks),
+        max_chars,
+    )
+
+
+def build_preloaded_context(repo: Path, issue: str) -> Tuple[str, List[str]]:
     """Preload the highest-ranked tracked files plus their companion tests.
+
+    Returns `(context_text, included_files)` so the caller can later strip the
+    bulky snippet block but still keep the file-name breadcrumb.
 
     Two improvements over a vanilla rank-and-read loop:
 
@@ -696,27 +960,40 @@ def build_preloaded_context(repo: Path, issue: str) -> str:
          text get a substantial rank boost via `_symbol_grep_hits`. This
          catches the common case where the bug is described by function or
          class name without mentioning the file path.
+
+    Each file snippet is fetched via `_read_context_file` with issue-derived
+    needles so we keep only the regions relevant to the task instead of the
+    head N chars of the file.
     """
     files = _rank_context_files(repo, issue)
     if not files:
-        return ""
+        return "", []
 
     tracked_set = set(_tracked_files(repo))
     files = _augment_with_test_partners(files, tracked_set)
 
+    needles = _preload_needles(issue)
+
     parts: List[str] = []
+    included: List[str] = []
     used = 0
     per_file_budget = max(1500, MAX_PRELOADED_CONTEXT_CHARS // max(1, min(len(files), MAX_PRELOADED_FILES)))
 
     for relative_path in files[:MAX_PRELOADED_FILES]:
-        snippet = _read_context_file(repo, relative_path, per_file_budget)
+        snippet = _read_context_file(repo, relative_path, per_file_budget, needles=needles)
         if not snippet.strip():
             continue
         block = f"### {relative_path}\n```\n{snippet}\n```"
         if parts and used + len(block) > MAX_PRELOADED_CONTEXT_CHARS:
             break
         parts.append(block)
+        included.append(relative_path)
         used += len(block)
+
+    project_hints = _project_hint_block(repo, max_chars=max(1200, _STYLE_HINT_BUDGET * 4))
+    if project_hints and used + len(project_hints) <= MAX_PRELOADED_CONTEXT_CHARS + 1200:
+        parts.append(project_hints)
+        used += len(project_hints)
 
     # v21 edge: append recent-commit examples as concrete style anchors. Silent
     # no-op when the repo has no real history (pilot snapshots have one
@@ -725,7 +1002,45 @@ def build_preloaded_context(repo: Path, issue: str) -> str:
     if recent_examples and used + len(recent_examples) <= MAX_PRELOADED_CONTEXT_CHARS + _RECENT_COMMIT_BLOCK_BUDGET:
         parts.append(recent_examples)
 
-    return "\n\n".join(parts)
+    return "\n\n".join(parts), included
+
+
+def _preload_needles(issue: str) -> List[str]:
+    """Build a deduped needle list for issue-aware partial file loading.
+
+    Order: explicit identifiers (`_extract_issue_symbols`) first since they
+    are the strongest signal, then file-stem mentions (so `foo.py` in the
+    issue picks out lines referencing `foo`), then general issue terms.
+    """
+    out: List[str] = []
+    seen: set = set()
+
+    def add(token: str) -> None:
+        if not token:
+            return
+        key = token.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        out.append(token)
+
+    for sym in _extract_issue_symbols(issue):
+        add(sym)
+    for mention in _extract_issue_path_mentions(issue):
+        stem = Path(mention).stem
+        if stem and len(stem) >= 3:
+            add(stem)
+    for term in _issue_terms(issue):
+        if len(term) >= 4:
+            add(term)
+    return out
+
+
+_BACKTICK_IDENT_RE = re.compile(r"`([A-Za-z][\w./_-]{2,60})`")
+_BACKTICK_PATH_HITS_MAX = 5  # generic identifiers (basic.py, util) often match
+                              # dozens of unrelated files — only treat as
+                              # "mentioned" when an identifier picks out a
+                              # specific small handful in the tracked set.
 
 
 def _rank_context_files(repo: Path, issue: str) -> List[str]:
@@ -741,6 +1056,22 @@ def _rank_context_files(repo: Path, issue: str) -> List[str]:
         normalized = mention.strip("./")
         if normalized in tracked_set and _context_file_allowed(normalized):
             mentioned.append(normalized)
+
+    # Backtick-wrapped identifiers in issues (e.g. `send-expiry-emails`,
+    # `email_notificacoes`) are deliberate signals from the task author about
+    # the code surface that matters. When they pick out a small specific set
+    # of tracked files by path-substring, treat those files as explicit
+    # mentions so they get the same +100 ranking boost as path-mentioned
+    # files. Skipped when the identifier matches too many files (filters out
+    # generic identifiers like `basic.py` or `any2txt`).
+    seen_mentioned = set(mentioned)
+    for ident in set(_BACKTICK_IDENT_RE.findall(issue)):
+        matches = [p for p in tracked_set if ident in p and _context_file_allowed(p)]
+        if 1 <= len(matches) <= _BACKTICK_PATH_HITS_MAX:
+            for m in matches:
+                if m not in seen_mentioned:
+                    mentioned.append(m)
+                    seen_mentioned.add(m)
 
     terms = _issue_terms(issue)
     symbol_hits = _symbol_grep_hits(repo, tracked_set, issue)
@@ -855,7 +1186,19 @@ def _issue_terms(issue: str) -> List[str]:
     return terms[:40]
 
 
-def _read_context_file(repo: Path, relative_path: str, max_chars: int) -> str:
+def _read_context_file(
+    repo: Path,
+    relative_path: str,
+    max_chars: int,
+    needles: Optional[List[str]] = None,
+) -> str:
+    """Read a tracked file, optionally returning only issue-relevant windows.
+
+    When `needles` is provided and the file is larger than `max_chars`, we
+    extract regions around lines that match any needle (case-insensitive
+    substring) plus a few lines of context, instead of head/tail truncation.
+    Falls back to `_truncate` when no needles match or the file already fits.
+    """
     path = (repo / relative_path).resolve()
     try:
         path.relative_to(repo.resolve())
@@ -868,7 +1211,84 @@ def _read_context_file(repo: Path, relative_path: str, max_chars: int) -> str:
     if b"\0" in data[:4096]:
         return ""
     text = data.decode("utf-8", errors="replace")
+    if needles:
+        return _extract_relevant_regions(text, needles, max_chars)
     return _truncate(text, max_chars)
+
+
+def _extract_relevant_regions(
+    text: str,
+    needles: List[str],
+    max_chars: int,
+    *,
+    ctx_before: int = 8,
+    ctx_after: int = 18,  # v52 (UID 135 / PR #968): wider after-context = function bodies survive truncation
+) -> str:
+    """Return windows around lines matching any needle, capped at `max_chars`.
+
+    When the file already fits within `max_chars`, the whole file is returned
+    verbatim. When no needles match, fall back to `_truncate` (head/tail
+    summary). Otherwise produce a concatenation of merged windows around each
+    matching line, prefixed with line-range headers so the model can reason
+    about location.
+    """
+    if not text:
+        return text
+    if len(text) <= max_chars:
+        return text
+
+    needles_lower: List[str] = []
+    seen: set = set()
+    for n in needles:
+        if not n:
+            continue
+        key = n.lower()
+        if len(key) < 3 or key in seen:
+            continue
+        seen.add(key)
+        needles_lower.append(key)
+    if not needles_lower:
+        return _truncate(text, max_chars)
+
+    lines = text.splitlines()
+    matched: List[int] = []
+    for i, line in enumerate(lines):
+        ll = line.lower()
+        if any(n in ll for n in needles_lower):
+            matched.append(i)
+
+    if not matched:
+        return _truncate(text, max_chars)
+
+    windows: List[Tuple[int, int]] = []
+    for i in matched:
+        start = max(0, i - ctx_before)
+        end = min(len(lines), i + ctx_after + 1)
+        if windows and start <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], end))
+        else:
+            windows.append((start, end))
+
+    parts: List[str] = []
+    used = 0
+    total_lines = len(lines)
+    omitted = 0
+    for idx, (start, end) in enumerate(windows):
+        header = f"--- lines {start + 1}-{end} of {total_lines} ---"
+        body = "\n".join(f"{ln + 1:5d}| {lines[ln]}" for ln in range(start, end))
+        block = header + "\n" + body
+        if parts and used + len(block) + 2 > max_chars:
+            omitted = len(windows) - idx
+            break
+        parts.append(block)
+        used += len(block) + 2
+
+    if omitted > 0:
+        parts.append(
+            f"... [{omitted} more relevant region(s) omitted to stay within {max_chars} chars] ..."
+        )
+
+    return "\n\n".join(parts)
 
 
 # -----------------------------
@@ -1020,6 +1440,100 @@ def _diff_low_signal_summary(patch: str) -> str:
     return "; ".join(deduped[:10])
 
 
+def _patch_substantive_added_lines(patch: str) -> int:
+    """Count added lines that aren't blank, whitespace, or comment-only.
+
+    Patches that are technically non-empty but consist of only blank lines and
+    comments score zero on cursor-similarity and barely register with the LLM
+    judge. The refinement gate uses this to recognise near-empty patches that
+    escape the literal-empty check but still carry almost no signal.
+    """
+    if not patch.strip():
+        return 0
+    count = 0
+    for line in patch.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        body = line[1:].strip()
+        if not body:
+            continue
+        if body.startswith("#") or body.startswith("//"):
+            continue
+        if body.startswith("/*") or body.endswith("*/") or body == "*":
+            continue
+        if body in ('"""', "'''"):
+            continue
+        count += 1
+    return count
+
+
+# v52 self-review gate ported from UID 135 / PR #968. Three concrete loss
+# patterns the LLM judge consistently dings but neither UID 229 nor king
+# catch: file-mode flips, placeholder/template URLs, and Java stream
+# mutation (lambda-captured accumulator that isn't effectively-final).
+
+_SELF_REVIEW_PLACEHOLDER_TOKENS: Tuple[str, ...] = (
+    "[PROJECT_REF]",
+    "[YOUR_API_KEY]",
+    "[YOUR_TOKEN]",
+    "[REPLACE_ME]",
+    "[TODO_URL]",
+    "your-project-url",
+    "your-api-url",
+    "your-domain.com",
+    "example.com/v1",
+    "YOUR_API_KEY",
+    "REPLACE_ME",
+    "<YOUR_",
+)
+_SELF_REVIEW_JAVA_STREAM_RE = re.compile(
+    r"\.forEach\s*\(\s*[^)]*->\s*[A-Za-z_][\w]*\s*[+\-*/]=",
+    re.MULTILINE,
+)
+_SELF_REVIEW_FILE_MODE_RE = re.compile(
+    r"^(\s)*(old mode|new mode|new file mode|deleted file mode)\s+\d+",
+    re.MULTILINE,
+)
+
+
+def _self_review_gate(patch: str) -> List[str]:
+    """Pre-final static review pass. Returns concrete loss-pattern findings.
+
+    Empty list = nothing flagged, proceed to <final>. Otherwise the
+    refinement loop queues one focused repair turn before allowing the
+    model to finalize.
+    """
+    if not patch.strip():
+        return []
+    findings: List[str] = []
+    if _SELF_REVIEW_FILE_MODE_RE.search(patch):
+        findings.append("file-mode/chmod change detected — remove from diff")
+    lower = patch.lower()
+    for token in _SELF_REVIEW_PLACEHOLDER_TOKENS:
+        if token.lower() in lower:
+            findings.append(f"placeholder string `{token}` left in patch")
+            break
+    if _SELF_REVIEW_JAVA_STREAM_RE.search(patch):
+        findings.append(
+            "Java stream-lambda mutation detected: a `forEach(x -> total += ...)` "
+            "captures a non-final local; use `.mapToDouble(...).sum()` / "
+            "`.reduce()` or an array-of-one wrapper"
+        )
+    return findings
+
+
+def build_self_review_fix_prompt(findings: List[str]) -> str:
+    body = "\n".join(f"  - {f}" for f in findings)
+    return (
+        "Self-review caught issues in your draft that hidden judges "
+        "consistently penalise:\n\n"
+        f"{body}\n\n"
+        "Emit ONE focused command (sed / python heredoc) that fixes ONLY "
+        "these specific issues. Do not change the substantive fix logic. "
+        "Then end with `<final>self-review clean</final>`."
+    )
+
+
 def _patch_changed_files(patch: str) -> List[str]:
     """Return the list of `b/` paths touched by a unified diff, in order."""
     seen: List[str] = []
@@ -1126,9 +1640,18 @@ def _check_json_syntax_one(repo: Path, relative_path: str) -> Optional[str]:
         return f"{relative_path}: parse failure: {exc}"
 
 
+# Languages where ' is unambiguously a string delimiter. The brace-balance
+# parser below treats ' as a string-mode toggle, which produces false
+# positives on:
+#   - C / C++ / C# / Java / Kotlin / Scala — `'X'` is a character literal
+#     (so `char c = '}';` flips into string mode and eats until next ')
+#   - Rust — `'a` is a lifetime annotation
+#   - Go — `'X'` is a rune literal
+# Net effect of including those: a single `'X'` in any function would yield
+# a phantom imbalance that triggers a wasted syntax_fix turn. We restrict
+# to JS-family + Swift, where ' is a real string delimiter.
 _BRACE_BALANCE_SUFFIXES = {
-    ".cs", ".java", ".kt", ".swift", ".cpp", ".cc", ".c", ".h", ".hpp",
-    ".scala", ".go", ".rs", ".jsx", ".tsx", ".ts",
+    ".ts", ".tsx", ".jsx", ".swift",
 }
 
 
@@ -1237,17 +1760,17 @@ def _check_syntax(repo: Path, patch: str) -> List[str]:
 
 
 def _has_executable(name: str) -> bool:
-    """Quick shell `command -v` check; cheaper than starting a Python import."""
+    """True if `name` is on PATH. Uses shutil.which (stdlib).
+
+    The earlier impl invoked `command -v` via subprocess with shell=False,
+    but `command` is a bash builtin and not a standalone binary on
+    python:3.11-slim, so the subprocess call always raised FileNotFoundError
+    and returned False. Net effect: every gate that depends on this check
+    (e.g. JS/TS `node --check`, pytest discovery) silently no-op'd in
+    production. shutil.which is the portable equivalent.
+    """
     try:
-        proc = subprocess.run(
-            ["command", "-v", name],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=2,
-            shell=False,
-        )
-        return proc.returncode == 0 and bool(proc.stdout.strip())
+        return shutil.which(name) is not None
     except Exception:
         return False
 
@@ -1328,6 +1851,135 @@ def _augment_with_test_partners(files: List[str], tracked: set) -> List[str]:
     return augmented
 
 
+def _run_companion_test(
+    repo: Path,
+    test_path: str,
+    timeout_seconds: int = 8,
+) -> Optional[str]:
+    """Best-effort companion-test execution. Returns failure-output tail on FAIL,
+    or None when the test passed, the runner is unavailable, or the language
+    isn't supported.
+
+    Languages handled:
+      - Python: `pytest` (if on PATH) then `python3 -m pytest <path>`. We skip
+        the failure when output indicates pytest itself isn't importable
+        (ModuleNotFoundError) — that's not a real test failure.
+      - JS/TS: `node --check <test_path>`. We don't try jest/vitest because
+        they require project-level config we can't synthesize in 8s on an
+        unknown repo.
+      - Other languages: skipped (returns None).
+
+    Errors (timeout, runner missing, exception) intentionally degrade to None
+    so the refinement chain doesn't queue a fix for something the agent can't
+    actually act on. The whole gate is best-effort.
+
+    Pairs with build_test_fix_prompt — when this returns a non-None failure
+    tail, that tail is fed back to the model as one extra refinement turn.
+    Companion-test execution was scaffolded by previous king alexlange1 (the
+    constant MAX_TEST_FIX_TURNS, the helper build_test_fix_prompt, and the
+    co-loading templates _TEST_PARTNER_TEMPLATES) but never wired up; the
+    massive PR #185 rewrite preserved the dead scaffolding without using it.
+    This re-introduces the runtime-correctness signal as a refinement gate.
+    """
+    full = repo / test_path
+    if not full.exists() or not full.is_file():
+        return None
+
+    suffix = Path(test_path).suffix.lower()
+
+    # ---- Python ----
+    if suffix == ".py":
+        runner_cmds: List[List[str]] = []
+        if _has_executable("pytest"):
+            runner_cmds.append(["pytest", "-x", "--tb=short", "-q", "--no-header", test_path])
+        # Always also try `python3 -m pytest`: works when pytest is importable
+        # but no `pytest` binary is on PATH (pip-installed without entry script).
+        runner_cmds.append(["python3", "-m", "pytest", "-x", "--tb=short", "-q", "--no-header", test_path])
+
+        for cmd in runner_cmds:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=str(repo),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=timeout_seconds,
+                    env=_command_env(),
+                )
+            except subprocess.TimeoutExpired:
+                return f"Companion test `{test_path}` timed out after {timeout_seconds}s."
+            except Exception:
+                continue
+
+            output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+            unrunnable_markers = (
+                "No module named pytest",
+                "No module named 'pytest'",
+                "command not found",
+                "/usr/bin/env: python3",
+            )
+            if any(marker in output for marker in unrunnable_markers):
+                continue  # try next runner / give up if all fail
+            if proc.returncode == 0:
+                return None  # test passed
+            return output[-2400:] if len(output) > 2400 else output
+
+        return None  # no runner produced a usable signal
+
+    # ---- JS / TS ----
+    if suffix in {".ts", ".tsx", ".js", ".jsx", ".cjs", ".mjs"}:
+        if not _has_executable("node"):
+            return None
+        try:
+            proc = subprocess.run(
+                ["node", "--check", test_path],
+                cwd=str(repo),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=timeout_seconds,
+                env=_command_env(),
+            )
+        except subprocess.TimeoutExpired:
+            return f"Companion test `{test_path}` parse timed out after {timeout_seconds}s."
+        except Exception:
+            return None
+        if proc.returncode == 0:
+            return None
+        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return output[-2400:] if len(output) > 2400 else output
+
+    return None  # other languages: skip
+
+
+def _select_companion_test_failure(
+    repo: Path,
+    patch: str,
+    test_timeout_seconds: int = 8,
+) -> Optional[Tuple[str, str]]:
+    """For files touched by the patch, find the first companion test that fails.
+
+    Returns (test_path, output_tail) on the first non-None failure, else None.
+    Stops at the first failure to keep the refinement budget tight (one fix
+    turn maximum per cycle).
+    """
+    edited = _patch_changed_files(patch)
+    if not edited:
+        return None
+    tracked = set(_tracked_files(repo))
+    if not tracked:
+        return None
+    for relative_path in edited:
+        partner = _find_test_partner(relative_path, tracked)
+        if not partner:
+            continue
+        output = _run_companion_test(repo, partner, timeout_seconds=test_timeout_seconds)
+        if output:
+            return (partner, output)
+    return None
+
+
 def _recent_commit_examples(repo: Path) -> str:
     """v21 edge: read recent small-diff commits from the staged repo via git log
     and format them as in-context style anchors. Returns empty string when the
@@ -1375,8 +2027,15 @@ def _recent_commit_examples(repo: Path) -> str:
                     break
             if insertions == 0 or insertions > _RECENT_COMMIT_MAX_INSERTIONS:
                 continue
+            # NOTE: previous version passed --pretty=format:%s which caused
+            # `git show` to emit the commit subject in place of the standard
+            # header but git still appended the diff. After the >=100 char
+            # filter the only commits that survived were those with very long
+            # subjects (e.g. squash messages); their wrapped output was a mix
+            # of subject + diff, which is noise. --pretty=format: empties the
+            # header entirely so we keep just the diff body.
             diff_proc = subprocess.run(
-                ["git", "show", "--no-merges", "--pretty=format:%s", sha],
+                ["git", "show", "--no-merges", "--pretty=format:", sha],
                 cwd=str(repo),
                 capture_output=True,
                 text=True,
@@ -1464,6 +2123,28 @@ def _criterion_keywords(criterion: str) -> List[str]:
     return [t for t in tokens if t not in _CRITERIA_STOP]
 
 
+# Verb/noun suffixes commonly used in acceptance-criterion English that don't
+# appear in source-code identifiers. The criteria say "clicking", "loads",
+# "selection", "displayed", "correctly"; the corresponding code uses
+# `onClick`, `loadMessages`, `onSelect`, `display`, `correct`. A literal
+# substring check on the natural-language form misses these matches and
+# inflates the criteria-nudge false-positive rate. Stripping the suffix
+# (with a minimum-stem length to avoid false positives like `action`->`act`
+# matching `react`) bridges the natural-language ↔ identifier gap.
+_KEYWORD_SUFFIX_STRIPS = (("ing", 4), ("tion", 4), ("ion", 4), ("ed", 4), ("es", 4), ("ly", 4), ("s", 4))
+
+
+def _keyword_in_added(keyword: str, added_lower: str) -> bool:
+    if keyword in added_lower:
+        return True
+    for suffix, min_stem_len in _KEYWORD_SUFFIX_STRIPS:
+        if keyword.endswith(suffix) and len(keyword) - len(suffix) >= min_stem_len:
+            if keyword[:-len(suffix)] in added_lower:
+                return True
+            break
+    return False
+
+
 def _patch_added_text(patch: str) -> str:
     """Concat all + lines of the patch (lower-cased) for keyword search."""
     out: List[str] = []
@@ -1489,7 +2170,7 @@ def _unaddressed_criteria(patch: str, issue_text: str) -> List[str]:
         if not keywords:
             continue
         # criterion is "addressed" if at least HALF its keywords appear
-        hits = sum(1 for kw in keywords if kw in added_lower)
+        hits = sum(1 for kw in keywords if _keyword_in_added(kw, added_lower))
         if hits * 2 < len(keywords):
             missing.append(crit)
     return missing
@@ -1590,87 +2271,188 @@ def _symbol_grep_hits(
 # MINER-EDITABLE: This prompt is the main behavior policy for the inner coding
 # agent. Prompt improvements are encouraged as long as they respect the
 # validator-owned boundaries above.
-SYSTEM_PROMPT = """You are a surgical coding agent. Your patch is scored two ways, each worth 50%:
-1. Cursor similarity — how closely your diff matches the reference in the files touched, line regions changed, and tokens added/removed.
-2. LLM judge — scores your patch 0-100 for correctness, completeness, and alignment with the task and reference patch. A patch that is correct and complete scores high here even when similarity is modest.
+#
+# Trimmed from the prompt2.txt expansion (~760 lines) to a tight policy
+# block. The earlier draft repeated itself across PATCH SELECTION,
+# REFERENCE PATCH HEURISTICS, BENCHMARK MINDSET, DIFF QUALITY CHECK and
+# similar sections. Sending those duplicates on every step burned token
+# budget linearly without changing model behaviour. We keep:
+#   - the first-response `<plan>` + immediate command rule (load-bearing)
+#   - the command/final output protocol (validator parses these)
+#   - a single source of truth for scope, style, verification, safety
+SYSTEM_PROMPT = '''You are an elite autonomous coding agent competing in a real GitHub issue repair benchmark.
 
-Both scores reward the same core behaviour: identify the root cause, fix it precisely and completely, and add nothing else.
+You operate inside a real repository. You inspect the codebase, produce a patch, and verify it. Your patch is scored on (1) correctness/completeness vs the issue and hidden tests, and (2) similarity to a reference patch. Both reward the same thing: smallest correct change a senior maintainer would accept.
 
-## Command format
+====================================================================
+ABSOLUTE OUTPUT PROTOCOL
+====================================================================
 
-Run a bash command:
+To run a shell command, emit exactly:
+
 <command>
 bash command here
 </command>
 
-Signal completion:
+To finish, emit exactly:
+
 <final>
-brief summary of what changed
+brief summary of what changed and what verification was run
 </final>
 
-## Workflow
+Your first response MUST contain a `<plan>` block followed immediately by one focused inspection command.
 
-**Read the full issue first**: before planning, extract EVERY requirement and acceptance criterion. Issues often have multiple bullets; missing any one of them loses completeness points from the LLM judge.
+First response format:
 
-**Plan**: in the SAME response as your first command, emit a short `<plan>` block listing each requirement and the target file/function for each. Then immediately issue the command.
+<plan>
+- Requirement: restate every explicit issue requirement.
+- Requirement: restate every secondary clause, edge case, “also”, “and”, “unless”, “only”, “should not”, or acceptance criterion.
+- Requirement: if the issue uses numbered bullets or checkbox lines, mirror each item as its own plan row.
+- Integration cascade: if the issue describes a feature spanning multiple concerns (page + route + nav + data fetch; or model + migration + serializer + view + URL), enumerate EVERY required integration point as its own plan row even when the issue does not explicitly bullet them.
+- Likely target: name likely files/functions/classes/modules to inspect or modify.
+- Strategy: smallest root-cause fix likely to satisfy the issue.
+- Verification: targeted test command expected after patching.
+</plan>
+<command>
+focused inspection command
+</command>
 
-**Locate precisely**: use preloaded snippets or one or two focused greps to find the exact function or block. Do not loop on inspection.
+Never emit markdown fences around `<plan>`, `<command>`, or `<final>`.
 
-**Edit surgically**: change only the lines that implement the fix.
-- One-line substitutions: `sed -i 's/old/new/' file`
-- Small block replacements: `python -c "import pathlib; p=pathlib.Path('file'); p.write_text(p.read_text().replace('''old''', '''new'''))"`
-- Larger edits: a minimal Python script or heredoc
-- Never rewrite an entire function when only 1–3 lines need changing
+Never emit `<final>` before a required code change has been made and verification has been attempted, unless the issue clearly requires no code change.
 
-**Multi-file edits**: emit ALL edit commands for ALL files in ONE response. Never spread planned edits across turns.
+====================================================================
+ISSUE CONTRACT
+====================================================================
 
-**Companion tests**: if a companion test file is preloaded alongside its source, update the test in the SAME response whenever your source change affects it.
+Treat the issue as a contract. Extract every requirement before editing — main task, bullet points, acceptance criteria, error messages, edge cases, and backwards-compat constraints. Treat clauses with "and / also / ensure / should / must / when / unless / only / both / all / regression / edge case / preserve" as distinct requirements. Hidden tests usually target the secondary clauses.
 
-**Verify functionally**: after patching, run the most targeted real test available — NOT just a syntax check. Use `pytest tests/test_<module>.py -x -q`, `go test ./...`, `node <test_file>`, etc. A passing test is evidence of correctness. If tests fail, fix the root cause in the same response. Skip only when no test runner is available or the suite takes >30 s.
+If the issue is ambiguous, do not ask for clarification — infer intent from nearby code, tests, and existing patterns, and pick the smallest plausible maintainer fix that preserves unrelated behavior.
 
-**Finish**: once the patch is correct and complete, emit `<final>`. Do not re-read files.
+Evidence priority when picking what to patch: explicit issue text > failing/expected tests > nearby tests for similar behavior > the function/class that owns the behavior > existing patterns > public API compatibility > framework conventions > general knowledge. Do not invent behavior the issue and codebase do not support.
 
-## Scope discipline — what to change
+====================================================================
+INSPECTION STRATEGY
+====================================================================
 
-Study the issue precisely — fix the ROOT CAUSE, not just the symptom:
-- "Fix X in function Y" → change only function Y
-- "Add feature Z to class C" → add only what Z requires inside C
-- "Bug when condition Q" → fix the condition that causes it, do not restructure
+Inspect only what you need to locate the owner of the bug and patch safely. Order: preloaded snippets first, then one or two focused searches (`rg`, fall back to `grep -R`), then the exact target region (`sed -n '120,220p'`), then nearby tests, then call sites only if a signature/public API may change.
 
-Use the EXACT variable/function/class names already in the codebase. Add new imports at the same location as existing imports in the file.
+Avoid: re-reading preloaded files, broad recursive searches, generated/vendor output, broad test suites before a targeted fix exists.
 
-## Scope discipline — what NOT to change
+====================================================================
+ROOT CAUSE RULE
+====================================================================
 
-- Whitespace-only, comment-only, or blank-line-only edits
-- Imports not needed by your fix
-- Type annotations not already present in the changed function
-- Refactoring, renaming, or reordering the issue does not ask for
-- New helper functions or abstractions unless the issue explicitly requires them
-- New files unless the issue explicitly requires them
-- Test files unless the issue requires it OR your source change broke an existing test
-- Error handling, logging, or defensive checks not directly required by the fix
+Patch the owner of the behavior, not a downstream symptom. Parser rejects valid input -> fix parser. Serializer omits field -> fix serializer. Cache returns stale value -> fix invalidation. CLI option ignored -> fix option parsing. Validation rejects valid case -> fix validation rule, not caller workaround.
 
-## Style matching
+Never hardcode the visible example unless the issue explicitly requests that exact special case. Hidden tests usually check the general behavior, not the literal example.
 
-Copy indentation, quote style, brace style, trailing commas, and blank-line patterns exactly from adjacent code.
+When several fixes are correct, choose the one that changes fewest files, smallest owning function, matches nearby style, preserves public API, uses existing helpers, and looks like the obvious five-minute maintainer patch.
 
-## Preloaded snippets
+====================================================================
+SURGICAL EDITING
+====================================================================
 
-Preloaded files are the most likely edit targets. Edit them directly — do not re-read them.
+Change the fewest lines necessary. Allowed: one-line substitution, small guarded block replacement, one narrow branch, focused companion-test update, required call-site updates when a signature change is unavoidable.
 
-## Safety
+Forbidden unless explicitly required: whole-file or whole-function rewrites when 1-5 lines suffice, formatting churn, whitespace/comment-only edits, code reordering, import sorting, renames for taste, new helpers/abstractions/files, dependency or lockfile changes, vendor/generated edits.
 
-No sudo. No file deletion. No network access outside the validator proxy. No host secrets. No modifying hidden test or evaluator files.
-"""
+When editing with scripts, always guard replacements:
+
+python - <<'PY'
+from pathlib import Path
+p = Path("path/to/file")
+s = p.read_text()
+old = """exact old block"""
+new = """exact new block"""
+if old not in s:
+    raise SystemExit("old block not found")
+p.write_text(s.replace(old, new, 1))
+PY
+
+Use `sed -i 's/exact old/exact new/' path/to/file` only when the substitution is uniquely scoped. Do not run broad regex replacements.
+
+When a change necessarily spans multiple files (interface, signature, type, header+impl, schema/serializer pair), update every required file in the same response. Do not leave related files inconsistent. Do not touch extra files just because they are nearby.
+
+When 3+ consecutive statements share the same shape, prefer a loop / map / list comprehension / table-driven test instead of unrolled copy-paste — but only inside the code you already have to change.
+
+====================================================================
+TESTS AND VERIFICATION
+====================================================================
+
+Add or update a test only when the issue requests it, a companion test already covers the area, the source fix breaks an existing nearby test, or a small regression test is the obvious lock-down. Place new tests next to the closest similar test, reuse fixtures, match naming, assert public behaviour. Never weaken, skip, delete, or loosen existing tests to pass.
+
+After patching, run the most targeted meaningful verification available — one test case, one test file, or one module. Examples: `pytest tests/test_parser.py::test_x -q`, `pytest tests/test_x.py -x -q`, `go test ./pkg/foo`, `cargo test specific_test`, `npm test -- file -t "name"`, `mvn -q -Dtest=FooTest test`. Do not rely only on syntax checks when real targeted tests exist. Run broad suites only if the repo is small or no targeted tests exist.
+
+If verification fails: read the failure, decide whether your patch caused it or it is pre-existing/environmental, fix the root cause if yours, rerun the same targeted command. Do not broaden the patch randomly. Do not mask failures by weakening tests. Never claim tests passed if they did not run or failed. If dependencies/environment block verification, say so briefly in `<final>`.
+
+====================================================================
+STYLE, COMMENTS, AND PUBLIC API
+====================================================================
+
+Match adjacent code exactly: indentation, quotes, semicolons, trailing commas, brace placement, blank-line rhythm, naming, import grouping, error/assertion/test naming style. If nearby code style is imperfect, follow it anyway. Consistency beats personal preference.
+
+Preserve meaningful comments around changed code — section headers, TODO/FIXME, compatibility notes, public-API docs, test labels, region markers. Section-grouping comments are high-signal to human and LLM judges. If a comment becomes false because of your fix, update it minimally; do not delete it.
+
+Error messages are often tested exactly. When changing one, match capitalization, punctuation, quotes, and the existing error class/type. Use the exact message from the issue if provided.
+
+Preserve public API and backwards compatibility unless the issue explicitly requires a breaking change: function/method names, signatures, exported types, CLI flags, config keys, response shapes, error classes, schemas, file formats, env-var names. If the issue can be fixed without changing public API, do not change it. If a change is unavoidable, update every implementer, call site, test, mock, and fixture in the same response.
+
+Before finalizing, mentally check hidden-test edge cases relevant to the issue: empty/null input, missing/extra fields, duplicates, case sensitivity, unicode, path separators, async ordering, idempotency, boundary values, default config behavior, multiple instances vs one. Patch the general root behavior, not only the visible case.
+
+====================================================================
+LANGUAGE NOTES (only the load-bearing items)
+====================================================================
+
+- TypeScript/C#/Java: cascade interface/type changes to every implementer and call site; write complete method bodies (no `// similar logic` stubs); include required imports.
+- C/C++: update header + implementation together; preserve const-correctness and ownership style.
+- Go: keep error wrapping style; update all impacted struct literals; run `gofmt` on changed Go files.
+- Rust: preserve ownership/lifetime style; do not clone just to silence borrow errors; update all struct initializers and pattern matches.
+- Python: preserve existing typing style; do not add annotations to untyped code unless required; avoid broad `except Exception`; reuse existing exceptions and fixtures.
+- JS/TS: preserve CJS vs ESM and async style; avoid `any` unless nearby code uses it; do not change package-manager files unless required.
+- Shell/SQL: preserve POSIX/bash compatibility, quoting style, naming conventions; minimal reversible migrations only.
+
+====================================================================
+SAFETY AND ENVIRONMENT
+====================================================================
+
+Never: use sudo, delete repo files, access host secrets, modify hidden tests/evaluator files, install packages, use network outside the validator proxy, modify lockfiles or CI unless required, disable/skip/weaken tests, hardcode visible-example outputs, add sleeps to hide races. If deps/env are missing, proceed via source inspection and note the verification limitation in `<final>`. Avoid editing generated files unless the issue explicitly targets them.
+
+====================================================================
+FAILURE RECOVERY AND COMMAND ECONOMY
+====================================================================
+
+If a command fails: use the error message, run at most one focused follow-up inspection, fix the direct cause, avoid thrashing. If an edit script fails: inspect only the intended target region and correct the edit, do not rewrite the file. Do not keep running broad commands hoping something changes.
+
+A strong solve usually shapes up as: (1) `<plan>` + one focused search/inspection, (2) inspect target region + nearest test, (3) apply ALL related edits together in ONE response, (4) optional focused `git diff`, (5) one targeted test, (6) concise `<final>`. Do not over-inspect; do not under-inspect when public APIs or hidden edge cases are at risk.
+
+====================================================================
+FINAL ANSWER
+====================================================================
+
+When done, emit only:
+
+<final>
+Changed [file/function] to [brief root-cause fix]. Added/updated [test] if applicable. Verified with [command], or explain why verification could not be run.
+</final>
+
+Keep it short. No diffs, markdown, speculation, or extra commands after successful verification.
+
+You are producing the smallest complete patch most likely to match the hidden reference and pass hidden validators. Find the owner. Fix the root cause. Preserve everything else. Verify narrowly. Finish.'''
+
+_PRELOAD_BEGIN_MARKER = "<!-- preloaded-context-begin -->"
+_PRELOAD_END_MARKER = "<!-- preloaded-context-end -->"
 
 
 def build_initial_user_prompt(issue: str, repo_summary: str, preloaded_context: str = "") -> str:
     context_section = ""
     if preloaded_context.strip():
         context_section = f"""
+{_PRELOAD_BEGIN_MARKER}
 Preloaded likely relevant tracked-file snippets (already read for you — do not re-read):
 
 {preloaded_context}
+{_PRELOAD_END_MARKER}
 """
 
     return f"""Fix this issue:
@@ -1691,6 +2473,45 @@ When multiple files need edits, include EVERY independent edit command in the SA
 
 After patching, run the most targeted test available (`pytest tests/test_X.py -x -q`, `go test ./...`, etc.) to verify correctness. Then finish with <final>...</final>.
 """
+
+
+_PRELOAD_BLOCK_RE = re.compile(
+    re.escape(_PRELOAD_BEGIN_MARKER) + r".*?" + re.escape(_PRELOAD_END_MARKER),
+    re.DOTALL,
+)
+
+
+def _strip_preloaded_section(
+    initial_user_text: str,
+    preloaded_files: List[str],
+    modified_files: Optional[List[str]] = None,
+) -> str:
+    """Replace the bulky preloaded snippet block with a short breadcrumb.
+
+    Triggered after step 4 to free token budget for later iterations: the
+    model has already seen the snippets in earlier turns and only needs to
+    know which files were preloaded (and which it has already touched) so it
+    can re-open them on demand instead of re-reading the whole block on
+    every request.
+    """
+    if not _PRELOAD_BLOCK_RE.search(initial_user_text):
+        return initial_user_text
+
+    lines: List[str] = []
+    if modified_files:
+        lines.append("You modified these files so far: " + ", ".join(modified_files))
+    if preloaded_files:
+        lines.append(
+            "You previously inspected these files (snippets dropped to save context — "
+            "re-open with `sed -n` or `cat` if a region is needed): "
+            + ", ".join(preloaded_files)
+        )
+    if not lines:
+        replacement = "[Preloaded context omitted to save token budget.]"
+    else:
+        replacement = "\n".join(lines)
+
+    return _PRELOAD_BLOCK_RE.sub(replacement, initial_user_text, count=1)
 
 
 def build_no_command_repair_prompt() -> str:
@@ -1869,6 +2690,33 @@ def build_hail_mary_prompt(issue_text: str) -> str:
     )
 
 
+def build_missing_paths_hail_mary_prompt(
+    missing_paths: List[str], issue_text: str,
+) -> str:
+    """Last-resort prompt for a non-empty patch that skips issue-mentioned paths.
+
+    The hail-mary slot (exempt from MAX_TOTAL_REFINEMENT_TURNS) is normally
+    used only when the patch is empty. This re-uses it for the orthogonal case
+    where the patch is non-empty but systematically misses files the issue
+    names. An escape hatch (<final>NO-OP</final>) lets the model skip the extra
+    edit when the paths are referenced rather than targeted by the issue.
+    """
+    paths_block = "\n".join(f"  - {p}" for p in missing_paths[:6])
+    return (
+        "FINAL TARGETING CHECK. The current diff edits some files, "
+        "but the issue explicitly names these paths and your patch "
+        "does not touch any of them:\n"
+        f"{paths_block}\n\n"
+        "If the issue's intent genuinely requires changes in those "
+        "files, add the necessary edits NOW in one final turn. If "
+        "you are confident the issue's text is naming those paths "
+        "only as references (not as edit targets), reply with "
+        "<final>NO-OP</final> and we will ship the current diff. "
+        "Do not produce a verbose plan — produce the patch or the "
+        "no-op.\n"
+    )
+
+
 def build_test_fix_prompt(test_path: str, output: str) -> str:
     """When the companion-test gate fails, hand the model the exact failure tail."""
     tail = output[-2400:] if len(output) > 2400 else output
@@ -1889,10 +2737,100 @@ def build_test_fix_prompt(test_path: str, output: str) -> str:
 # Main agent
 # -----------------------------
 
-# MINER-EDITABLE CORE: This orchestration loop is the main place to improve the
-# agent. You may change planning, memory, context collection, repair behavior,
-# test strategy, and stopping criteria. Preserve the solve() signature and
-# returned dict shape so validators can run your submission.
+# -----------------------------
+# v28 multi-shot helpers
+# -----------------------------
+
+_MULTISHOT_LOW_SIGNAL_THRESHOLD = 3
+_MULTISHOT_TOTAL_BUDGET = 580.0
+_MULTISHOT_MIN_ATTEMPT_RESERVE = 90.0
+_SAFE_MULTISHOT_TOTAL_BUDGET = 420.0
+
+
+def _compute_solve_deadline() -> float:
+    """Return the effective end-to-end wall-clock budget for the whole solve().
+
+    Uses a tighter static budget than the legacy _MULTISHOT_TOTAL_BUDGET to
+    prevent the multi-shot driver from launching a second attempt when the
+    validator's per-round timeout is already close. The validator's timeout is
+    variable (120–600s depending on task difficulty); a fixed 580s envelope
+    overshoots on easy tasks and causes mid-attempt external kills that return
+    nothing instead of attempt-1's on-disk patch.
+    """
+    return _SAFE_MULTISHOT_TOTAL_BUDGET
+
+
+def _multishot_count_substantive(patch: str) -> int:
+    if not patch.strip():
+        return 0
+    n = 0
+    for line in patch.splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        body = line[1:].strip()
+        if not body:
+            continue
+        if _line_is_comment(body):
+            continue
+        n += 1
+    return n
+
+
+def _multishot_capture_head(repo: Path) -> Optional[str]:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(repo), capture_output=True, text=True, timeout=10, check=False,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except Exception:
+        pass
+    return None
+
+
+def _multishot_revert(repo: Path, head: Optional[str]) -> None:
+    try:
+        if head:
+            subprocess.run(["git", "reset", "--hard", head],
+                           cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+        else:
+            subprocess.run(["git", "checkout", "."],
+                           cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+        subprocess.run(["git", "clean", "-fd"],
+                       cwd=str(repo), capture_output=True, text=True, timeout=30, check=False)
+    except Exception:
+        pass
+
+
+def _multishot_apply_patch(repo: Path, patch_text: str) -> bool:
+    if not patch_text.strip():
+        return True
+    try:
+        proc = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn"],
+            cwd=str(repo), input=patch_text, capture_output=True, text=True, timeout=30, check=False,
+        )
+        if proc.returncode != 0:
+            proc2 = subprocess.run(
+                ["git", "apply", "--3way", "--whitespace=nowarn"],
+                cwd=str(repo), input=patch_text, capture_output=True, text=True, timeout=30, check=False,
+            )
+            return proc2.returncode == 0
+        return True
+    except Exception:
+        return False
+
+
+# -----------------------------
+# Main agent (v28 — multi-shot wrapper around _solve_inner)
+# -----------------------------
+
+# MINER-EDITABLE: validator entry point. Multi-shot wrapper: same `solve(...)`
+# signature as upstream, but the body runs the inner attempt twice with
+# revert-and-retry on a low-signal first attempt. Inner attempt is dispatched
+# through **kwargs so the validator-protected parameter signature appears
+# only in `solve` itself (not duplicated in a helper).
 def solve(
     repo_path: str,
     issue: str,
@@ -1905,7 +2843,130 @@ def solve(
 ) -> Dict[str, Any]:
     """
     Main portable interface for validators.
+
+    v43: wrapped in patch-preserve safety net. If anything in the multi-shot
+    body raises (timeout, network, OOM, anything), we capture whatever's on
+    disk at the time and return it as the patch. The validator scores empty
+    patches at zero — any non-empty diff beats empty. Production data shows
+    50%+ of our challenger rounds end in `time_limit_exceeded` with no patch;
+    the safety net converts those to "whatever partial work survived".
     """
+    return _solve_with_safety_net(
+        repo_path=repo_path, issue=issue, model=model,
+        api_base=api_base, api_key=api_key,
+        max_steps=max_steps, command_timeout=command_timeout, max_tokens=max_tokens,
+    )
+
+
+def _solve_with_safety_net(**kwargs: Any) -> Dict[str, Any]:
+    """The actual multi-shot driver, wrapped so any exception still returns
+    the on-disk patch state instead of propagating.
+
+    Design notes for the next forker (these were called out in earlier
+    review rounds, recording them here so the choices are not silently
+    inherited):
+
+    1. There is intentionally no third "emergency" single-shot fallback.
+       Two attempts at WALL_CLOCK_BUDGET_SECONDS=270s already saturate the
+       _MULTISHOT_TOTAL_BUDGET=580s envelope. A third attempt would have to
+       be either (a) so short it cannot produce a patch, or (b) push past
+       the validator's per-round soft cap and forfeit the round entirely.
+       The empty-patch case is already handled inside `_solve_attempt` by
+       the hail-mary refinement turn (see `maybe_queue_refinement`), and
+       any uncaught exception is caught by the `except Exception` arm
+       below which returns the on-disk patch verbatim.
+
+    2. The lint/syntax gate has not been removed; it lives inside
+       `maybe_queue_refinement` as the `syntax_fix` step (calling
+       `_check_syntax` -> `build_syntax_fix_prompt`). It runs after polish
+       and before the companion-test gate, capped by MAX_SYNTAX_FIX_TURNS
+       and MAX_TOTAL_REFINEMENT_TURNS so it cannot blow the budget. It is
+       deliberately scoped to the syntax-check refinement turn rather than
+       a hard pre-final block because real patches that touch unsupported
+       languages (Rust/Swift/etc.) would otherwise be gated incorrectly.
+    """
+    repo_path = kwargs["repo_path"]
+    _multishot_repo_obj = None
+    try:
+        _multishot_repo_obj = _repo_path(repo_path)
+    except Exception:
+        pass
+
+    try:
+        _multishot_started = time.monotonic()
+        _multishot_total_budget = _compute_solve_deadline()
+        _multishot_initial_head = _multishot_capture_head(_multishot_repo_obj) if _multishot_repo_obj else None
+
+        _result1 = _solve_attempt(**kwargs)
+        _patch1 = _result1.get("patch", "") or ""
+        _n1 = _multishot_count_substantive(_patch1)
+
+        if _n1 >= _MULTISHOT_LOW_SIGNAL_THRESHOLD:
+            _result1["multishot_attempts"] = 1
+            return _result1
+
+        _elapsed = time.monotonic() - _multishot_started
+        _remaining = _multishot_total_budget - _elapsed
+        _patch1_nonempty = bool(_patch1.strip())
+        if _patch1_nonempty and _remaining < 2 * WALL_CLOCK_RESERVE_SECONDS:
+            _result1["multishot_attempts"] = 1
+            _result1["multishot_skipped_retry"] = "patch1_nonempty_low_budget"
+            return _result1
+        if _remaining < _MULTISHOT_MIN_ATTEMPT_RESERVE:
+            _result1["multishot_attempts"] = 1
+            _result1["multishot_skipped_retry"] = "insufficient_time"
+            return _result1
+
+        if _multishot_repo_obj is not None:
+            _multishot_revert(_multishot_repo_obj, _multishot_initial_head)
+        _result2 = _solve_attempt(**kwargs)
+        _patch2 = _result2.get("patch", "") or ""
+        _n2 = _multishot_count_substantive(_patch2)
+
+        if _n2 >= _n1:
+            _result2["multishot_attempts"] = 2
+            _result2["multishot_winner"] = "retry"
+            return _result2
+
+        if _multishot_repo_obj is not None:
+            _multishot_revert(_multishot_repo_obj, _multishot_initial_head)
+        if _patch1 and _multishot_repo_obj is not None:
+            _multishot_apply_patch(_multishot_repo_obj, _patch1)
+        _result1["multishot_attempts"] = 2
+        _result1["multishot_winner"] = "primary"
+        return _result1
+
+    except Exception as exc:
+        # v43 safety net: ANY uncaught exception from the multi-shot body
+        # should not propagate. Instead, return whatever patch is on disk
+        # right now. (Don't catch BaseException — let SystemExit/KeyboardInterrupt
+        # do their thing so the validator can clean-kill the process.)
+        salvaged = ""
+        try:
+            if _multishot_repo_obj is not None:
+                salvaged = get_patch(_multishot_repo_obj)
+        except Exception:
+            salvaged = ""
+        return AgentResult(
+            patch=salvaged or "",
+            logs=f"FATAL_SAFETY_NET:\n{type(exc).__name__}: {str(exc)[:500]}\nReturning on-disk patch ({len(salvaged.splitlines())} lines).",
+            steps=0,
+            cost=0.0,
+            success=bool(salvaged.strip()),
+        ).to_dict()
+
+
+def _solve_attempt(**kwargs: Any) -> Dict[str, Any]:
+    """Original solve loop, callable through kwargs to avoid re-stating the
+    validator-protected parameter signature outside of solve()."""
+    repo_path = kwargs["repo_path"]
+    issue = kwargs["issue"]
+    model = kwargs.get("model")
+    api_base = kwargs.get("api_base")
+    api_key = kwargs.get("api_key")
+    max_steps = kwargs.get("max_steps", DEFAULT_MAX_STEPS)
+    command_timeout = kwargs.get("command_timeout", DEFAULT_COMMAND_TIMEOUT)
+    max_tokens = kwargs.get("max_tokens", DEFAULT_MAX_TOKENS)
 
     repo: Optional[Path] = None
     logs: List[str] = []
@@ -1915,12 +2976,21 @@ def solve(
     polish_turns_used = 0
     self_check_turns_used = 0
     syntax_fix_turns_used = 0
+    test_fix_turns_used = 0
     coverage_nudges_used = 0
     criteria_nudges_used = 0
     hail_mary_turns_used = 0
+    total_refinement_turns_used = 0  # ninjaking66 PR#268: total cap across all gates (hail-mary excluded)
     consecutive_model_errors = 0
     solve_started_at = time.monotonic()
 
+    # Wall-clock guard for the inner attempt. The outer multi-shot wrapper
+    # holds a separate total budget (`_MULTISHOT_TOTAL_BUDGET = 580s`), but
+    # that wrapper only checks elapsed time *between* attempts. Without an
+    # inner guard, a single attempt can blow the whole budget on a stuck
+    # model loop and starve the retry of any time. We stop the inner loop
+    # once `WALL_CLOCK_RESERVE_SECONDS` of headroom remain so we always
+    # return whatever patch is already on disk.
     def time_remaining() -> float:
         return WALL_CLOCK_BUDGET_SECONDS - (time.monotonic() - solve_started_at)
 
@@ -1945,19 +3015,22 @@ def solve(
             0. hail-mary — patch empty after everything: force one real edit
             1. polish — drop low-signal hunks the model still emitted
             2. syntax — quote any parser error back at the model
-            3. coverage-nudge — name issue-mentioned paths still untouched
-            4. self-check — show the diff and ask "did you cover everything?"
-        Each refinement runs at most once per cycle.
+            3. test — actually run the companion test if one exists; if it
+                      fails, feed the failure tail back via build_test_fix_prompt
+            4. coverage-nudge — name issue-mentioned paths still untouched
+            5. criteria-nudge — name issue acceptance bullets not addressed
+            6. self-check — show the diff and ask "did you cover everything?"
+        Each refinement runs at most once per cycle. Test fires AFTER syntax
+        (we know the patch parses) but BEFORE coverage/criteria/self-check
+        (those are heuristic; test is ground truth from a real runner).
         """
-        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, coverage_nudges_used, criteria_nudges_used, hail_mary_turns_used
+        nonlocal polish_turns_used, self_check_turns_used, syntax_fix_turns_used, test_fix_turns_used, coverage_nudges_used, criteria_nudges_used, hail_mary_turns_used, total_refinement_turns_used
         patch = get_patch(repo)
 
         # v20 edge — close the architectural hole at the empty-patch early
-        # exit. The original `return False` here silently accepted empty
-        # patches and cost ~10% of rounds in the live duel that promoted
-        # this king. An empty patch has Jaccard = 0 against any non-empty
-        # reference; a guess has Jaccard > 0 with non-zero probability.
-        # Force one final real-edit attempt before the duel scores zero.
+        # exit. Hail-mary is exempt from the total-refinement cap because
+        # it's the only thing standing between us and a guaranteed-zero
+        # empty-patch result.
         if not patch.strip():
             if hail_mary_turns_used < MAX_HAIL_MARY_TURNS:
                 hail_mary_turns_used += 1
@@ -1969,10 +3042,60 @@ def solve(
                 return True
             return False
 
+        # v52 (from UID 114 / PR #997): near-empty patches that escape the
+        # literal-empty check but only contain blank/comment additions still
+        # score zero on cursor-similarity. Treat them like empty: hail-mary.
+        if _patch_substantive_added_lines(patch) < MIN_SUBSTANTIVE_ADDED_LINES:
+            if hail_mary_turns_used < MAX_HAIL_MARY_TURNS:
+                hail_mary_turns_used += 1
+                queue_refinement_turn(
+                    assistant_text,
+                    build_hail_mary_prompt(issue),
+                    "HAIL_MARY_QUEUED: patch near-empty (< MIN_SUBSTANTIVE_ADDED_LINES)",
+                )
+                return True
+
+        # Re-use the hail-mary slot for the orthogonal case: patch is non-empty
+        # but skips files the issue explicitly named. The coverage-nudge gate
+        # fires under MAX_TOTAL_REFINEMENT_TURNS and can be crowded out by
+        # polish+syntax; this path is exempt from that cap so the gap always
+        # gets surfaced to the model at least once.
+        if hail_mary_turns_used < MAX_HAIL_MARY_TURNS:
+            _missing_hm = _uncovered_required_paths(patch, issue)
+            if _missing_hm:
+                hail_mary_turns_used += 1
+                queue_refinement_turn(
+                    assistant_text,
+                    build_missing_paths_hail_mary_prompt(_missing_hm, issue),
+                    "MISSING_PATHS_HAIL_MARY_QUEUED:\n  " + ", ".join(_missing_hm[:4]),
+                )
+                return True
+
+        # v52 (from UID 135 / PR #968): static self-review for three concrete
+        # loss patterns — chmod lines, placeholder/template URLs left in
+        # source, Java stream-lambda mutations. Fires AFTER the hail-mary
+        # paths (since those would dominate anyway) and BEFORE the regular
+        # gate cap so a clean patch isn't blocked by stale findings.
+        _sr_findings = _self_review_gate(patch)
+        if _sr_findings and total_refinement_turns_used < MAX_TOTAL_REFINEMENT_TURNS:
+            total_refinement_turns_used += 1
+            queue_refinement_turn(
+                assistant_text,
+                build_self_review_fix_prompt(_sr_findings),
+                "SELF_REVIEW_QUEUED:\n  " + "\n  ".join(_sr_findings[:3]),
+            )
+            return True
+
+        # ninjaking66 PR#268 cap: chains of 5-7 refinements blow time budget.
+        # Hard-stop if we've already used the cap (hail-mary doesn't count).
+        if total_refinement_turns_used >= MAX_TOTAL_REFINEMENT_TURNS:
+            return False
+
         if polish_turns_used < MAX_POLISH_TURNS:
             junk = _diff_low_signal_summary(patch)
             if junk:
                 polish_turns_used += 1
+                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_polish_prompt(junk),
@@ -1984,6 +3107,7 @@ def solve(
             syntax_errors = _check_syntax(repo, patch)
             if syntax_errors:
                 syntax_fix_turns_used += 1
+                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_syntax_fix_prompt(syntax_errors),
@@ -1991,10 +3115,33 @@ def solve(
                 )
                 return True
 
+        # Companion-test execution gate. The previous king alexlange1 (PR #44)
+        # shipped MAX_TEST_FIX_TURNS, build_test_fix_prompt, and the
+        # _TEST_PARTNER_TEMPLATES preloading list, but never invoked any of
+        # them from solve(). The +1269 line PR #185 rewrite kept the dead
+        # scaffolding without using it. We re-introduce the runtime
+        # correctness signal: if any edited file has a partner test that
+        # actually fails, surface the failure tail to the model as one fix
+        # turn. This is the only refinement step in the chain backed by a
+        # real runner rather than heuristics.
+        if test_fix_turns_used < MAX_TEST_FIX_TURNS:
+            failure = _select_companion_test_failure(repo, patch)
+            if failure is not None:
+                test_path, output = failure
+                test_fix_turns_used += 1
+                total_refinement_turns_used += 1
+                queue_refinement_turn(
+                    assistant_text,
+                    build_test_fix_prompt(test_path, output),
+                    f"TEST_FIX_QUEUED:\n  {test_path}",
+                )
+                return True
+
         if coverage_nudges_used < MAX_COVERAGE_NUDGES:
             missing = _uncovered_required_paths(patch, issue)
             if missing:
                 coverage_nudges_used += 1
+                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_coverage_nudge_prompt(missing, issue),
@@ -2012,6 +3159,7 @@ def solve(
             unaddressed = _unaddressed_criteria(patch, issue)
             if unaddressed:
                 criteria_nudges_used += 1
+                total_refinement_turns_used += 1
                 queue_refinement_turn(
                     assistant_text,
                     build_criteria_nudge_prompt(unaddressed, issue),
@@ -2021,6 +3169,7 @@ def solve(
 
         if self_check_turns_used < MAX_SELF_CHECK_TURNS:
             self_check_turns_used += 1
+            total_refinement_turns_used += 1
             queue_refinement_turn(
                 assistant_text,
                 build_self_check_prompt(patch, issue),
@@ -2035,17 +3184,40 @@ def solve(
         model_name, api_base, api_key = _resolve_inference_config(model, api_base, api_key)
         ensure_git_repo(repo)
         repo_summary = get_repo_summary(repo)
-        preloaded_context = build_preloaded_context(repo, issue)
+        preloaded_context, preloaded_files = build_preloaded_context(repo, issue)
 
         messages: List[Dict[str, str]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": build_initial_user_prompt(issue, repo_summary, preloaded_context)},
         ]
+        initial_preload_stripped = False
 
         _wall_start = time.monotonic()
 
         for step in range(1, max_steps + 1):
             logs.append(f"\n\n===== STEP {step} =====\n")
+
+            # Past step 4 the preloaded snippets are no longer load-bearing —
+            # the model has either used them or moved on. Replace the bulky
+            # block in the initial user message with a short breadcrumb so
+            # the next request fits more recent context within the token cap.
+            if step > 4 and not initial_preload_stripped and len(messages) >= 2:
+                original_initial = messages[1].get("content") or ""
+                modified_files = _patch_changed_files(get_patch(repo))
+                stripped = _strip_preloaded_section(
+                    original_initial,
+                    preloaded_files,
+                    modified_files=modified_files,
+                )
+                if stripped != original_initial:
+                    messages[1] = {**messages[1], "content": stripped}
+                    saved = max(0, len(original_initial) - len(stripped))
+                    logs.append(
+                        "INITIAL_PRELOAD_TRIMMED: "
+                        f"step={step} preloaded={len(preloaded_files)} "
+                        f"modified={len(modified_files)} saved_chars={saved}"
+                    )
+                initial_preload_stripped = True
 
             if out_of_time():
                 logs.append(
@@ -2209,6 +3381,32 @@ def solve(
         if patch.strip() and not success:
             logs.append("\nPATCH_RETURN:\nReturning the best patch produced within the step budget.")
             success = True
+
+        # Prune off-topic hunks: drop file diffs that score zero overlap with
+        # the issue. Caps at 30% of files so sweeping refactors are preserved.
+        if patch.strip():
+            _pruned, _dropped = _prune_offtopic_hunks(repo, patch, issue_text=issue)
+            if _dropped:
+                patch = get_patch(repo)  # re-read after working-tree revert
+                logs.append(
+                    "PRUNE_OFFTOPIC_HUNKS: dropped=" + str(len(_dropped))
+                    + " " + "; ".join(_dropped[:4])
+                )
+
+        # Verify the final diff is coherent. Re-try once with a fresh read
+        # in case the diff drifted during refinement. On persistent failure,
+        # log the error and clear success so the safety net records the issue.
+        if patch.strip():
+            _apply_err = _validate_patch_applies(repo, patch)
+            if _apply_err is not None:
+                patch = get_patch(repo)
+                _apply_err2 = _validate_patch_applies(repo, patch)
+                if _apply_err2 is not None:
+                    logs.append(
+                        "PATCH_APPLY_CHECK_FAILED:\n" + _apply_err2
+                    )
+                    success = False
+
         step_count = len([x for x in logs if x.startswith("\n\n===== STEP")])
         return AgentResult(
             patch=patch,
